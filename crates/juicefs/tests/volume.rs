@@ -385,6 +385,7 @@ fn hide_internal_and_cache_options() {
 	assert!(stats.contains("fuse_open_handlers"), "{stats}");
 	let config = run(hidden.config_json());
 	assert!(config.contains("\"Name\": \"options\""), "{config}");
+	drop(hidden);
 
 	// The same volume mounted without the flag still shows them.
 	let shown = boxfs_juicefs::Volume::mount(
@@ -402,6 +403,7 @@ fn hide_internal_and_cache_options() {
 			"{internal:?} must be listed: {names:?}"
 		);
 	}
+	drop(shown);
 
 	// Memory-only cache with non-default eviction and checksum, plus a custom
 	// readahead and writeback, exercises the remaining option plumbing.
@@ -434,7 +436,7 @@ fn hide_internal_and_cache_options() {
 	assert!(tuned.is_writeback());
 	assert!(try_run(tuned.save_state()).is_err());
 
-	drop((tuned, shown, hidden));
+	drop(tuned);
 	drop(fs::remove_dir_all(&dir));
 }
 
