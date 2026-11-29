@@ -129,6 +129,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/vfs"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 const (
@@ -146,6 +147,7 @@ type dispatchTask struct {
 type session struct {
 	v           *vfs.VFS
 	blob        object.ObjectStorage
+	registry    *prometheus.Registry
 	mu          sync.RWMutex
 	closing     atomic.Bool
 	snapshotted atomic.Bool
@@ -154,12 +156,13 @@ type session struct {
 	wg          sync.WaitGroup
 }
 
-func newSession(v *vfs.VFS, blob object.ObjectStorage) *session {
+func newSession(v *vfs.VFS, blob object.ObjectStorage, registry *prometheus.Registry) *session {
 	s := &session{
-		v:       v,
-		blob:    blob,
-		jobs:    make(chan dispatchTask, dispatchQueueSize),
-		lockSem: make(chan struct{}, blockingLockLimit),
+		v:        v,
+		blob:     blob,
+		registry: registry,
+		jobs:     make(chan dispatchTask, dispatchQueueSize),
+		lockSem:  make(chan struct{}, blockingLockLimit),
 	}
 	s.wg.Add(dispatchWorkers)
 	for range dispatchWorkers {
@@ -247,12 +250,12 @@ func juicefs_mount(payload *C.char, options *C.juicefs_mount_options, err *C.uin
 			copy(opts.restoreState, raw)
 		}
 	}
-	v, blob, mountErr := buildVFS(C.GoString(payload), opts)
+	v, blob, registry, mountErr := buildVFS(C.GoString(payload), opts)
 	if mountErr != nil {
 		*err = newBytes([]byte(mountErr.Error()))
 		return 0
 	}
-	return C.uintptr_t(cgo.NewHandle(newSession(v, blob)))
+	return C.uintptr_t(cgo.NewHandle(newSession(v, blob, registry)))
 }
 
 // juicefs_dispatch schedules `fn(arg)` onto the session's bounded Go goroutine
@@ -913,6 +916,38 @@ func juicefs_bytes_copy(b C.uintptr_t, buf *C.char, capacity C.size_t) {
 //export juicefs_bytes_free
 func juicefs_bytes_free(b C.uintptr_t) {
 	cgo.Handle(b).Delete()
+}
+
+// juicefs_stats returns the Prometheus metrics text equivalent to `.stats`,
+// as a bytes handle.
+//
+//export juicefs_stats
+func juicefs_stats(h C.uintptr_t, out *C.uintptr_t) C.int {
+	return guard(h, func(s *session) C.int {
+		*out = newBytes(vfs.CollectMetrics(s.registry))
+		return 0
+	})
+}
+
+// juicefs_config returns the sanitized VFS configuration JSON equivalent to
+// `.config`, as a bytes handle.
+//
+//export juicefs_config
+func juicefs_config(h C.uintptr_t, out *C.uintptr_t) C.int {
+	return guard(h, func(s *session) C.int {
+		cfg := *s.v.Conf
+		cfg.Format = s.v.Meta.GetFormat()
+		if s.v.UpdateFormat != nil {
+			s.v.UpdateFormat(&cfg.Format)
+		}
+		cfg.Format.RemoveSecret()
+		data, err := json.MarshalIndent(&cfg, "", " ")
+		if err != nil {
+			return C.int(syscall.EIO)
+		}
+		*out = newBytes(data)
+		return 0
+	})
 }
 
 // juicefs_readlink returns a symbolic link's target, as a bytes handle.

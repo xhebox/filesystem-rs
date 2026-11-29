@@ -1,0 +1,41 @@
+--- a/pkg/meta/sql_sqlite.go
++++ b/pkg/meta/sql_sqlite.go
+@@ -20,18 +20,23 @@
+ package meta
+ 
+ import (
+-	"github.com/mattn/go-sqlite3"
++	"database/sql"
++	"errors"
++
++	"modernc.org/sqlite"
++	sqlite3 "modernc.org/sqlite/lib"
+ )
+ 
+ func isSQLiteDuplicateEntryErr(err error) bool {
+-	if e, ok := err.(sqlite3.Error); ok {
+-		return e.Code == sqlite3.ErrConstraint
++	var e *sqlite.Error
++	if errors.As(err, &e) {
++		return (e.Code() & 0xff) == sqlite3.SQLITE_CONSTRAINT
+ 	}
+ 	return false
+ }
+ 
+ func init() {
+-	errBusy = sqlite3.ErrBusy
++	sql.Register("sqlite3", &sqlite.Driver{})
+ 	dupErrorCheckers = append(dupErrorCheckers, isSQLiteDuplicateEntryErr)
+ 	Register("sqlite3", newSQLMeta)
+ }
+--- a/pkg/object/sql_sqlite.go
++++ b/pkg/object/sql_sqlite.go
+@@ -20,7 +20,7 @@
+ package object
+ 
+ import (
+-	_ "github.com/mattn/go-sqlite3"
++	_ "modernc.org/sqlite"
+ )
+ 
+ func init() {
