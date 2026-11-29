@@ -125,7 +125,7 @@ pub struct MountOptions<'a> {
 	/// Set `meta.Config.ReadOnly` before the metadata client is created.
 	pub read_only: bool,
 	/// Omit internal nodes (`.stats`, `.config`, `.accesslog`, `.trash`) from
-	/// root directory listings.
+	/// root directory listings and bypass their virtual interception.
 	pub hide_internal: bool,
 
 	// --- Metadata client (meta.Config) ---
@@ -365,6 +365,30 @@ impl Volume {
 	/// local disk, which cannot be migrated offline across hosts.
 	pub fn is_writeback(&self) -> bool {
 		self.writeback
+	}
+
+	/// Returns the Prometheus metrics text equivalent to JuiceFS `.stats`.
+	pub async fn stats(&self) -> io::Result<String> {
+		self.call(|handle| {
+			let mut out = 0usize;
+			// SAFETY: `out` is a valid out-pointer for the bytes handle.
+			let code = unsafe { binding::juicefs_stats(handle, &mut out) };
+			let bytes = take(code, out)?;
+			String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+		})
+		.await
+	}
+
+	/// Returns the sanitized VFS configuration JSON equivalent to JuiceFS `.config`.
+	pub async fn config_json(&self) -> io::Result<String> {
+		self.call(|handle| {
+			let mut out = 0usize;
+			// SAFETY: `out` is a valid out-pointer for the bytes handle.
+			let code = unsafe { binding::juicefs_config(handle, &mut out) };
+			let bytes = take(code, out)?;
+			String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+		})
+		.await
 	}
 
 	/// Runs `f` against the session's handle on Go's bounded goroutine pool.

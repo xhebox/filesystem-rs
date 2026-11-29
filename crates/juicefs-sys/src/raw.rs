@@ -655,6 +655,12 @@ unsafe extern "C" {
 	pub fn juicefs_bytes_free(b: usize);
 }
 unsafe extern "C" {
+	pub fn juicefs_stats(h: usize, out: *mut usize) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+	pub fn juicefs_config(h: usize, out: *mut usize) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
 	pub fn juicefs_readlink(
 		h: usize,
 		ctx: *mut juicefs_ctx,

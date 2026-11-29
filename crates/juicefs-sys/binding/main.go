@@ -30,6 +30,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juicedata/juicefs/pkg/vfs"
 	"github.com/prometheus/client_golang/prometheus"
+	_ "modernc.org/sqlite"
 )
 
 // main is never called: this package is built as an archive and linked into
@@ -233,18 +234,18 @@ func (m subdirMeta) NewDirHandler(ctx meta.Context, ino meta.Ino, plus bool, ent
 
 // buildVFS replicates the essential stage-3 mount flow of upstream
 // cmd/mount.go: meta client, object storage, cached chunk store, VFS.
-func buildVFS(payload string, opts mountOptions) (*vfs.VFS, object.ObjectStorage, error) {
+func buildVFS(payload string, opts mountOptions) (*vfs.VFS, object.ObjectStorage, *prometheus.Registry, error) {
 	var restored *snapshotEnvelope
 	if len(opts.restoreState) > 0 {
 		var env snapshotEnvelope
 		if err := json.Unmarshal(opts.restoreState, &env); err != nil {
-			return nil, nil, fmt.Errorf("decode juicefs snapshot state: %w", err)
+			return nil, nil, nil, fmt.Errorf("decode juicefs snapshot state: %w", err)
 		}
 		if env.Version != snapshotVersion {
-			return nil, nil, fmt.Errorf("unsupported juicefs snapshot version %d", env.Version)
+			return nil, nil, nil, fmt.Errorf("unsupported juicefs snapshot version %d", env.Version)
 		}
 		if len(env.VfsState) == 0 {
-			return nil, nil, fmt.Errorf("juicefs snapshot state carries empty vfs_state")
+			return nil, nil, nil, fmt.Errorf("juicefs snapshot state carries empty vfs_state")
 		}
 		restored = &env
 	}
@@ -274,28 +275,28 @@ func buildVFS(payload string, opts mountOptions) (*vfs.VFS, object.ObjectStorage
 	format, err := metaCli.Load(true)
 	if err != nil {
 		_ = metaCli.Shutdown()
-		return nil, nil, fmt.Errorf("load volume format: %w", err)
+		return nil, nil, nil, fmt.Errorf("load volume format: %w", err)
 	}
 	if st := metaCli.Chroot(meta.Background(), subdir); st != 0 {
 		_ = metaCli.Shutdown()
-		return nil, nil, fmt.Errorf("chroot %q: %w", subdir, st)
+		return nil, nil, nil, fmt.Errorf("chroot %q: %w", subdir, st)
 	}
 	if err := metaCli.NewSession(true); err != nil {
 		_ = metaCli.Shutdown()
-		return nil, nil, fmt.Errorf("new session: %w", err)
+		return nil, nil, nil, fmt.Errorf("new session: %w", err)
 	}
 
 	if err := format.Decrypt(); err != nil {
 		_ = metaCli.CloseSession()
 		_ = metaCli.Shutdown()
-		return nil, nil, fmt.Errorf("format decrypt: %w", err)
+		return nil, nil, nil, fmt.Errorf("format decrypt: %w", err)
 	}
 	object.UserAgent = "juicefs"
 	blob, err := object.CreateStorage(strings.ToLower(format.Storage), format.Bucket, format.AccessKey, format.SecretKey, format.SessionToken)
 	if err != nil {
 		_ = metaCli.CloseSession()
 		_ = metaCli.Shutdown()
-		return nil, nil, fmt.Errorf("object storage: %w", err)
+		return nil, nil, nil, fmt.Errorf("object storage: %w", err)
 	}
 
 	cacheDir := opts.cacheDir
@@ -392,13 +393,13 @@ func buildVFS(payload string, opts mountOptions) (*vfs.VFS, object.ObjectStorage
 		if err := json.Unmarshal(restored.VfsState, &parsed); err != nil {
 			_ = metaCli.Shutdown()
 			object.Shutdown(blob)
-			return nil, nil, fmt.Errorf("invalid juicefs vfs handle table: %w", err)
+			return nil, nil, nil, fmt.Errorf("invalid juicefs vfs handle table: %w", err)
 		}
 		tmpFile, err := createTempStateFile(cacheDir)
 		if err != nil {
 			_ = metaCli.Shutdown()
 			object.Shutdown(blob)
-			return nil, nil, fmt.Errorf("stage juicefs restore state: %w", err)
+			return nil, nil, nil, fmt.Errorf("stage juicefs restore state: %w", err)
 		}
 		restorePath = tmpFile.Name()
 		if _, err := tmpFile.Write(restored.VfsState); err != nil {
@@ -406,13 +407,13 @@ func buildVFS(payload string, opts mountOptions) (*vfs.VFS, object.ObjectStorage
 			_ = os.Remove(restorePath)
 			_ = metaCli.Shutdown()
 			object.Shutdown(blob)
-			return nil, nil, fmt.Errorf("write juicefs restore state: %w", err)
+			return nil, nil, nil, fmt.Errorf("write juicefs restore state: %w", err)
 		}
 		if err := tmpFile.Close(); err != nil {
 			_ = os.Remove(restorePath)
 			_ = metaCli.Shutdown()
 			object.Shutdown(blob)
-			return nil, nil, fmt.Errorf("close juicefs restore state: %w", err)
+			return nil, nil, nil, fmt.Errorf("close juicefs restore state: %w", err)
 		}
 		const clearCreateFlags = ^uint32(syscall.O_CREAT | syscall.O_EXCL | syscall.O_TRUNC)
 		for _, h := range parsed.Handler {
@@ -442,5 +443,5 @@ func buildVFS(payload string, opts mountOptions) (*vfs.VFS, object.ObjectStorage
 		_ = os.Remove(restorePath)
 		_ = os.Remove(restorePath + ".bak")
 	}
-	return v, blob, nil
+	return v, blob, registry, nil
 }

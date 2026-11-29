@@ -372,9 +372,19 @@ fn hide_internal_and_cache_options() {
 			"{internal:?} must not be listed: {names:?}"
 		);
 	}
-	// Hiding is a listing policy, not a permission: the node is still reachable.
 	let ctx = boxfs_juicefs::Ctx::default();
-	assert!(try_run(hidden.lookup(ctx, 1, c".config")).is_ok());
+	assert_eq!(
+		try_run(hidden.lookup(ctx, 1, c".config"))
+			.unwrap_err()
+			.raw_os_error(),
+		Some(libc::ENOENT)
+	);
+	assert!(try_run(hidden.mkdir(ctx, 1, c".config", 0o755, 0)).is_ok());
+
+	let stats = run(hidden.stats());
+	assert!(stats.contains("fuse_open_handlers"), "{stats}");
+	let config = run(hidden.config_json());
+	assert!(config.contains("\"Name\": \"options\""), "{config}");
 
 	// The same volume mounted without the flag still shows them.
 	let shown = boxfs_juicefs::Volume::mount(
