@@ -41,10 +41,12 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # `TLS_SLOT_APP` branch (`DATA runtime.tls_g = 16`, `NOPTR`) so the archive
 # carries no initial-exec `.tbss` relocations that Bionic's `dlopen` rejects.
 FROM golang:1.25-bookworm AS build-android
-RUN apt-get update && apt-get install -y --no-install-recommends patch python3 \
+# `unzip`, not `python3 -m zipfile`: the NDK's per-API compilers are symlinks
+# to `clang`, and only unzip recreates them with their exec bits.
+RUN apt-get update && apt-get install -y --no-install-recommends unzip patch \
 	&& rm -rf /var/lib/apt/lists/* \
 	&& wget -q https://dl.google.com/android/repository/android-ndk-r26d-linux.zip -O /tmp/ndk.zip \
-	&& python3 -m zipfile -e /tmp/ndk.zip / \
+	&& unzip -q /tmp/ndk.zip -d / \
 	&& mv /android-ndk-r26d /android-ndk \
 	&& rm /tmp/ndk.zip
 ENV PATH="/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin:${PATH}"
@@ -54,7 +56,7 @@ COPY binding .
 RUN --mount=type=cache,target=/go/pkg/mod \
 	--mount=type=cache,target=/root/.cache/go-build \
 	set -eu \
-	&& go mod vendor \
+	&& GOOS=linux GOARCH=arm64 CGO_ENABLED=1 go mod vendor \
 	&& for p in patches/*.patch; do patch -p1 -d vendor/github.com/juicedata/juicefs < "$p"; done \
 	&& ln -sf /android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar /usr/local/bin/ar \
 	&& sed -e 's/#ifdef TLSG_IS_VARIABLE/#ifdef GOOS_linux/' \
@@ -63,7 +65,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 	&& printf '{"Replace":{"/usr/local/go/src/runtime/tls_arm64.s":"/tmp/tls_arm64.s"}}\n' > /tmp/overlay.json \
 	&& mkdir -p /out \
 	&& CGO_ENABLED=1 GOOS=linux GOARCH=arm64 \
-		CC=aarch64-linux-android34-clang \
+		CC=/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang \
 		AR=llvm-ar \
 		go build -mod=vendor -overlay=/tmp/overlay.json -buildmode=c-archive -trimpath \
 		-ldflags="-s -w -X=runtime.godebugDefault=asyncpreemptoff=1" \
