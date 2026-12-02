@@ -2024,12 +2024,7 @@ impl Volume for PassthroughFs {
 	async fn copy(&self, from: &Path, to: &Path) -> io::Result<u64> {
 		let result = async { self.with(|state| state.volume_copy(from, to)) }.await?;
 		if let Some(idx) = &self.index {
-			let attr = Volume::stat(self, to).await?;
-			let data = Volume::read(self, to).await?;
-			for (name, raw) in idx.notify_write(to, &attr, &data) {
-				let _result = Volume::setxattr(self, to, name, &raw, 0).await;
-			}
-			idx.persist_roots(self).await;
+			idx.index_file(self, to).await?;
 		}
 		Ok(result)
 	}

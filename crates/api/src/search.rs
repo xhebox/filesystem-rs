@@ -19,6 +19,7 @@ pub struct IndexOptions {
 	pub enabled: bool,
 	pub persist_xattr: bool,
 	pub max_file_size: u64,
+	pub skip_trees: &'static [&'static str],
 }
 
 impl Default for IndexOptions {
@@ -27,6 +28,7 @@ impl Default for IndexOptions {
 			enabled: true,
 			persist_xattr: true,
 			max_file_size: 16 * 1024 * 1024,
+			skip_trees: &[],
 		}
 	}
 }
@@ -605,12 +607,33 @@ impl SearchIndex {
 		hooks.extend(self.custom_hooks.lock().unwrap().iter().cloned());
 		hooks
 	}
+	fn path_is_skipped(&self, path: &Path) -> bool {
+		if self.options.skip_trees.is_empty() {
+			return false;
+		}
+		path.ancestors()
+			.any(|ancestor| crate::should_skip_subtree(ancestor, self.options.skip_trees))
+	}
 	pub fn notify_write(
 		&self,
 		path: &Path,
 		attr: &Attr,
 		data: &[u8],
 	) -> Vec<(&'static CStr, Vec<u8>)> {
+		if !self.options.enabled || self.path_is_skipped(path) {
+			return Vec::new();
+		}
+		if attr.mode & 0o170000 != 0o100000
+			|| attr.size == 0
+			|| attr.size > self.options.max_file_size
+		{
+			self.paths.on_dir(path, attr);
+			self.content.on_remove(path);
+			for h in self.custom_hooks.lock().unwrap().iter() {
+				h.on_remove(path);
+			}
+			return Vec::new();
+		}
 		self.hooks()
 			.into_iter()
 			.filter_map(|h| {
@@ -623,7 +646,33 @@ impl SearchIndex {
 			})
 			.collect()
 	}
+	/// Update `path` in the index after an out-of-band mutation (such as
+	/// [`Volume::copy`]), reading file contents only when `attr.size` is non-zero
+	/// and within `options.max_file_size`.
+	pub async fn index_file<V: Volume + ?Sized>(&self, v: &V, path: &Path) -> io::Result<()> {
+		if !self.options.enabled || self.path_is_skipped(path) {
+			return Ok(());
+		}
+		let attr = v.stat(path).await?;
+		if attr.mode & 0o170000 != 0o100000
+			|| attr.size == 0
+			|| attr.size > self.options.max_file_size
+		{
+			let _unused = self.notify_write(path, &attr, &[]);
+			self.persist_roots(v).await;
+			return Ok(());
+		}
+		let data = v.read(path).await?;
+		for (name, raw) in self.notify_write(path, &attr, &data) {
+			let _result = v.setxattr(path, name, &raw, 0).await;
+		}
+		self.persist_roots(v).await;
+		Ok(())
+	}
 	pub fn notify_mkdir(&self, path: &Path, attr: &Attr) {
+		if !self.options.enabled || self.path_is_skipped(path) {
+			return;
+		}
 		for h in self.hooks() {
 			h.on_dir(path, attr);
 		}
@@ -708,7 +757,7 @@ impl SearchIndex {
 				}
 			}
 		}
-		let entries = v.walk(root).await?;
+		let entries = v.walk_excluding(root, self.options.skip_trees).await?;
 		let present: BTreeSet<_> = entries.iter().map(|e| e.path.clone()).collect();
 		for previous in self.paths.paths_under(root) {
 			if !present.contains(&previous.path) {
@@ -735,6 +784,17 @@ impl SearchIndex {
 				for h in &hooks {
 					h.on_dir(&path, &attr);
 				}
+				continue;
+			}
+			if attr.size == 0 || attr.size > self.options.max_file_size {
+				changed |= !same;
+				if !same {
+					self.content.on_remove(&path);
+					for h in self.custom_hooks.lock().unwrap().iter() {
+						h.on_remove(&path);
+					}
+				}
+				self.paths.on_dir(&path, &attr);
 				continue;
 			}
 			if same && hooks.iter().all(|h| h.contains(&path, &attr)) {

@@ -23,9 +23,13 @@ struct Counted<'a> {
 }
 impl<'a> Counted<'a> {
 	fn new(fs: &'a MemFs) -> Self {
+		Self::with_options(fs, IndexOptions::default())
+	}
+
+	fn with_options(fs: &'a MemFs, options: IndexOptions) -> Self {
 		Self {
 			fs,
-			index: SearchIndex::new(IndexOptions::default()),
+			index: SearchIndex::new(options),
 			walks: AtomicUsize::new(0),
 			reads: RefCell::default(),
 			xattrs: RefCell::default(),
@@ -48,6 +52,10 @@ impl Volume for Counted<'_> {
 		})
 		.await;
 		self.fs.walk(root).await
+	}
+	async fn walk_excluding(&self, root: &Path, skip_trees: &[&str]) -> io::Result<Vec<WalkEntry>> {
+		self.walks.fetch_add(1, Ordering::Relaxed);
+		self.fs.walk_excluding(root, skip_trees).await
 	}
 	async fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
 		self.reads.borrow_mut().push(path.to_owned());
@@ -283,4 +291,72 @@ fn concurrent_first_access_reconciles_only_once() {
 		.await;
 	});
 	assert_eq!(counted.walks.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn reconciliation_skips_oversized_files_and_excluded_subtrees_without_reading() {
+	block_on(async {
+		let fs = MemFs::new(false);
+		let root = Path::new("/");
+		Volume::create_dir_all(&fs, Path::new("/.git/objects/pack"))
+			.await
+			.unwrap();
+		Volume::write(&fs, Path::new("/.git/config"), b"Needle in config\n")
+			.await
+			.unwrap();
+		Volume::write(
+			&fs,
+			Path::new("/.git/objects/pack/pack-1.pack"),
+			b"Needle in git pack\n",
+		)
+		.await
+		.unwrap();
+		Volume::write(&fs, Path::new("/small.txt"), b"Needle in small\n")
+			.await
+			.unwrap();
+		Volume::write(&fs, Path::new("/huge.bin"), &[b'X'; 128])
+			.await
+			.unwrap();
+
+		let counted = Counted::with_options(
+			&fs,
+			IndexOptions {
+				max_file_size: 64,
+				skip_trees: &[".git/objects"],
+				..IndexOptions::default()
+			},
+		);
+		counted.index.register_hook(Arc::new(MockHook::default()));
+
+		let hits = counted
+			.search(root, &SearchQuery::new("Needle"))
+			.await
+			.unwrap();
+		let hit_paths: Vec<_> = hits.iter().map(|m| m.path.as_path()).collect();
+		assert_eq!(
+			hit_paths,
+			vec![Path::new("/.git/config"), Path::new("/small.txt")]
+		);
+
+		let read_paths = counted.reads.borrow().clone();
+		assert!(
+			!read_paths.iter().any(|p| p == Path::new("/huge.bin")),
+			"oversized file must never be read into memory during reconciliation: {read_paths:?}"
+		);
+		assert!(
+			!read_paths.iter().any(|p| p.starts_with("/.git/objects")),
+			"excluded subtree must never be read during reconciliation: {read_paths:?}"
+		);
+
+		let walked: Vec<_> = counted
+			.indexed_walk(root)
+			.await
+			.unwrap()
+			.into_iter()
+			.map(|e| e.path)
+			.collect();
+		assert!(walked.contains(&PathBuf::from("huge.bin")));
+		assert!(walked.contains(&PathBuf::from(".git/config")));
+		assert!(!walked.iter().any(|p| p.starts_with(".git/objects")));
+	});
 }

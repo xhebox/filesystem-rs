@@ -80,6 +80,17 @@ pub struct Volume {
 	index: Option<Arc<SearchIndex>>,
 	handle: usize,
 	writeback: bool,
+	sqlite_meta: bool,
+}
+
+fn normalize_meta_url(meta_url: &str) -> std::borrow::Cow<'_, str> {
+	if !meta_url.starts_with("sqlite3://") || meta_url.contains("_pragma=") {
+		return std::borrow::Cow::Borrowed(meta_url);
+	}
+	let sep = if meta_url.contains('?') { '&' } else { '?' };
+	std::borrow::Cow::Owned(format!(
+		"{meta_url}{sep}_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)"
+	))
 }
 
 struct DispatchedTask {
@@ -246,12 +257,13 @@ impl Volume {
 	/// JuiceFS volume at `meta_url`.
 	pub fn format(meta_url: &str, format: &Format) -> io::Result<()> {
 		start_runtime();
+		let normalized = normalize_meta_url(meta_url);
 		let c_str = |s: &str, label: &str| {
 			CString::new(s).map_err(|_| {
 				io::Error::new(io::ErrorKind::InvalidInput, format!("{label} has a NUL"))
 			})
 		};
-		let payload = c_str(meta_url, "metadata URL")?;
+		let payload = c_str(&normalized, "metadata URL")?;
 		let name = c_str(&format.name, "volume name")?;
 		let storage = c_str(&format.storage, "storage")?;
 		let bucket = c_str(&format.bucket, "bucket")?;
@@ -288,7 +300,9 @@ impl Volume {
 	/// documentation.
 	pub fn mount(meta_url: &str, options: MountOptions<'_>) -> io::Result<Volume> {
 		start_runtime();
-		let payload = CString::new(meta_url).map_err(|_| {
+		let sqlite_meta = meta_url.starts_with("sqlite3://");
+		let normalized = normalize_meta_url(meta_url);
+		let payload = CString::new(normalized.as_ref()).map_err(|_| {
 			io::Error::new(io::ErrorKind::InvalidInput, "the metadata URL has a NUL")
 		})?;
 		let cache = options
@@ -358,6 +372,7 @@ impl Volume {
 			handle,
 			index: None,
 			writeback,
+			sqlite_meta,
 		})
 	}
 
@@ -1623,7 +1638,12 @@ fn sync_resolve_parent(handle: usize, ctx: &Ctx, path: &Path) -> io::Result<(u64
 	Ok((parent, name))
 }
 
-fn sync_walk(handle: usize, ctx: &Ctx, root: &Path) -> io::Result<Vec<WalkEntry>> {
+fn sync_walk(
+	handle: usize,
+	ctx: &Ctx,
+	root: &Path,
+	skip_trees: &[&str],
+) -> io::Result<Vec<WalkEntry>> {
 	let parts = split_path(root)?;
 	let root_ino = sync_resolve_dir(handle, ctx, &parts)?;
 	let mut out = Vec::new();
@@ -1631,6 +1651,9 @@ fn sync_walk(handle: usize, ctx: &Ctx, root: &Path) -> io::Result<Vec<WalkEntry>
 	while let Some((dir, relative)) = pending.pop() {
 		for entry in sync_readdir_all(handle, ctx, dir)? {
 			let path = relative.join(name_to_path(&entry.name)?);
+			if entry.attr.typ == TYPE_DIRECTORY && api::should_skip_subtree(&path, skip_trees) {
+				continue;
+			}
 			out.push(WalkEntry {
 				path: path.clone(),
 				attr: wire_attr(entry.ino, &entry.attr),
@@ -1813,6 +1836,7 @@ fn sync_remove_tree(
 	parent: u64,
 	name: &CStr,
 	skip_trash: bool,
+	threads: c_int,
 ) -> io::Result<()> {
 	check(unsafe {
 		binding::juicefs_remove_tree(
@@ -1821,7 +1845,7 @@ fn sync_remove_tree(
 			parent,
 			name.as_ptr().cast_mut(),
 			u8::from(skip_trash),
-			8,
+			threads,
 		)
 	})
 }
@@ -2337,7 +2361,21 @@ impl VolumeApi for Volume {
 		let root = root.to_path_buf();
 		self.call(move |handle| {
 			let ctx = Ctx::default();
-			sync_walk(handle, &ctx, &root)
+			sync_walk(handle, &ctx, &root, &[])
+		})
+		.await
+	}
+
+	async fn walk_excluding(&self, root: &Path, skip_trees: &[&str]) -> io::Result<Vec<WalkEntry>> {
+		if skip_trees.is_empty() {
+			return VolumeApi::walk(self, root).await;
+		}
+		let root = root.to_path_buf();
+		let owned: Vec<String> = skip_trees.iter().map(|s| (*s).to_owned()).collect();
+		self.call(move |handle| {
+			let ctx = Ctx::default();
+			let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+			sync_walk(handle, &ctx, &root, &refs)
 		})
 		.await
 	}
@@ -2500,6 +2538,11 @@ impl VolumeApi for Volume {
 				}
 			})
 			.await?;
+		let index_limit = self
+			.index
+			.as_ref()
+			.filter(|idx| idx.options().enabled)
+			.map(|idx| usize::try_from(idx.options().max_file_size).unwrap_or(usize::MAX));
 		Ok(Box::new(JuicefsWriter {
 			vol: self,
 			path: path.to_path_buf(),
@@ -2507,7 +2550,8 @@ impl VolumeApi for Volume {
 			fh,
 			offset: 0,
 			finished: false,
-			index_buf: self.index.is_some().then(Vec::new),
+			index_limit: index_limit.unwrap_or(0),
+			index_buf: index_limit.filter(|&limit| limit > 0).map(|_| Vec::new()),
 		}))
 	}
 
@@ -2669,6 +2713,7 @@ impl VolumeApi for Volume {
 	}
 
 	async fn remove_all(&self, path: &Path) -> io::Result<()> {
+		let threads = if self.sqlite_meta { 1 } else { 8 };
 		async {
 			let path = path.to_path_buf();
 			self.call(move |handle| {
@@ -2677,13 +2722,13 @@ impl VolumeApi for Volume {
 				if parts.is_empty() {
 					for entry in sync_readdir_all(handle, &ctx, ROOT_INO)? {
 						if let Ok(c_name) = CString::new(entry.name) {
-							sync_remove_tree(handle, &ctx, ROOT_INO, &c_name, true)?;
+							sync_remove_tree(handle, &ctx, ROOT_INO, &c_name, true, threads)?;
 						}
 					}
 					return Ok(());
 				}
 				let (parent, name) = sync_resolve_parent(handle, &ctx, &path)?;
-				sync_remove_tree(handle, &ctx, parent, &name, true)
+				sync_remove_tree(handle, &ctx, parent, &name, true, threads)
 			})
 			.await
 		}
@@ -2754,12 +2799,7 @@ impl VolumeApi for Volume {
 		}
 		.await?;
 		if let Some(idx) = &self.index {
-			let attr = VolumeApi::stat(self, to).await?;
-			let data = VolumeApi::read(self, to).await?;
-			for (name, raw) in idx.notify_write(to, &attr, &data) {
-				let _result = VolumeApi::setxattr(self, to, name, &raw, 0).await;
-			}
-			idx.persist_roots(self).await;
+			idx.index_file(self, to).await?;
 		}
 		Ok(result)
 	}
@@ -2770,6 +2810,7 @@ impl VolumeApi for Volume {
 		if src_parts.is_empty() || dst_parts.is_empty() || dst_parts.starts_with(&src_parts) {
 			return Err(io::Error::from_raw_os_error(libc::EINVAL));
 		}
+		let concurrency = if self.sqlite_meta { 1 } else { 8 };
 		async {
 			self.call(move |handle| {
 				let ctx = Ctx::default();
@@ -2789,7 +2830,7 @@ impl VolumeApi for Volume {
 						src_entry.ino,
 						dst_parent,
 						dst_name[0].as_ptr().cast_mut(),
-						8,
+						concurrency,
 					)
 				})
 			})
@@ -2803,8 +2844,6 @@ impl VolumeApi for Volume {
 	}
 }
 
-const STREAM_INDEX_LIMIT: usize = 16 * 1024 * 1024;
-
 struct JuicefsWriter<'v> {
 	vol: &'v Volume,
 	path: PathBuf,
@@ -2812,6 +2851,7 @@ struct JuicefsWriter<'v> {
 	fh: u64,
 	offset: u64,
 	finished: bool,
+	index_limit: usize,
 	index_buf: Option<Vec<u8>>,
 }
 
@@ -2822,7 +2862,7 @@ impl<'v> VolumeWriter<'v> for JuicefsWriter<'v> {
 				return Ok(());
 			}
 			if let Some(buf) = &mut self.index_buf {
-				if buf.len().saturating_add(data.len()) <= STREAM_INDEX_LIMIT {
+				if buf.len().saturating_add(data.len()) <= self.index_limit {
 					buf.extend_from_slice(data);
 				} else {
 					self.index_buf = None;
@@ -2870,9 +2910,10 @@ impl<'v> VolumeWriter<'v> for JuicefsWriter<'v> {
 				flush_res
 			})
 			.await?;
-			if let (Some(idx), Some(buf)) = (&vol.index, index_buf) {
+			if let Some(idx) = &vol.index {
 				let attr = VolumeApi::stat(vol, &path).await?;
-				for (name, raw) in idx.notify_write(&path, &attr, &buf) {
+				let buf = index_buf.as_deref().unwrap_or(&[]);
+				for (name, raw) in idx.notify_write(&path, &attr, buf) {
 					let _result = VolumeApi::setxattr(vol, &path, name, &raw, 0).await;
 				}
 				idx.persist_roots(vol).await;
