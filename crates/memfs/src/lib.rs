@@ -902,7 +902,7 @@ impl FsState {
 		Ok((parent, name))
 	}
 
-	fn walk(&self, root: &Path) -> io::Result<Vec<WalkEntry>> {
+	fn walk(&self, root: &Path, skip_trees: &[&str]) -> io::Result<Vec<WalkEntry>> {
 		let parts = split_path(root)?;
 		let root_ino = self.resolve_dir(&parts)?;
 		let mut out = Vec::new();
@@ -916,6 +916,9 @@ impl FsState {
 				let child = self.tree.node(child_ino)?;
 				let path = relative.join(name_to_path(name)?);
 				if child.is_dir() {
+					if api::should_skip_subtree(&path, skip_trees) {
+						continue;
+					}
 					pending.push((child_ino, path.clone()));
 				}
 				out.push(WalkEntry {
@@ -1472,7 +1475,11 @@ impl Volume for MemFs {
 	}
 
 	async fn walk(&self, root: &Path) -> io::Result<Vec<WalkEntry>> {
-		self.with(|state| state.walk(root))
+		self.with(|state| state.walk(root, &[]))
+	}
+
+	async fn walk_excluding(&self, root: &Path, skip_trees: &[&str]) -> io::Result<Vec<WalkEntry>> {
+		self.with(|state| state.walk(root, skip_trees))
 	}
 
 	async fn write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
@@ -1758,12 +1765,7 @@ impl Volume for MemFs {
 		}
 		.await?;
 		if let Some(idx) = &self.index {
-			let attr = Volume::stat(self, to).await?;
-			let data = Volume::read(self, to).await?;
-			for (name, raw) in idx.notify_write(to, &attr, &data) {
-				let _result = Volume::setxattr(self, to, name, &raw, 0).await;
-			}
-			idx.persist_roots(self).await;
+			idx.index_file(self, to).await?;
 		}
 		Ok(result)
 	}

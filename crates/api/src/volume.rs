@@ -93,7 +93,17 @@ pub trait Volume {
 	/// Defaults to [`list`](Volume::list) + [`stat`](Volume::stat); backends may
 	/// override it with native traversal.
 	async fn walk(&self, root: &Path) -> io::Result<Vec<WalkEntry>> {
-		walk_with_listing(self, root).await
+		walk_with_listing_excluding(self, root, &[]).await
+	}
+
+	/// Like [`walk`](Volume::walk), without descending into or emitting any
+	/// directory whose relative path ends with an entry in `skip_trees`
+	/// (for example `".git/objects"`).
+	async fn walk_excluding(&self, root: &Path, skip_trees: &[&str]) -> io::Result<Vec<WalkEntry>> {
+		if skip_trees.is_empty() {
+			return self.walk(root).await;
+		}
+		walk_with_listing_excluding(self, root, skip_trees).await
 	}
 
 	/// Writes `data` to `path`, creating the file if absent or truncating it if
@@ -199,6 +209,10 @@ impl<V: Volume + ?Sized> Volume for &V {
 
 	async fn walk(&self, root: &Path) -> io::Result<Vec<WalkEntry>> {
 		(**self).walk(root).await
+	}
+
+	async fn walk_excluding(&self, root: &Path, skip_trees: &[&str]) -> io::Result<Vec<WalkEntry>> {
+		(**self).walk_excluding(root, skip_trees).await
 	}
 
 	async fn write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
@@ -357,6 +371,11 @@ impl<V: Volume> Volume for SubVolume<V> {
 		self.inner.walk(&root).await
 	}
 
+	async fn walk_excluding(&self, root: &Path, skip_trees: &[&str]) -> io::Result<Vec<WalkEntry>> {
+		let root = self.resolve(root)?;
+		self.inner.walk_excluding(&root, skip_trees).await
+	}
+
 	async fn write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
 		let path = self.resolve(path)?;
 		self.inner.write(&path, data).await
@@ -431,10 +450,20 @@ impl<V: Volume> Volume for SubVolume<V> {
 	}
 }
 
-/// Lists and stats each entry, then sorts by relative path.
-async fn walk_with_listing<V: Volume + ?Sized>(
+/// Returns `true` when `rel_path` ends with any non-empty path suffix in
+/// `skip_trees` (such as `".git/objects"`).
+pub fn should_skip_subtree(rel_path: &Path, skip_trees: &[&str]) -> bool {
+	skip_trees
+		.iter()
+		.any(|suffix| !suffix.is_empty() && rel_path.ends_with(suffix))
+}
+
+/// Lists and stats each entry, skipping directories matched by `skip_trees`,
+/// then sorts by relative path.
+async fn walk_with_listing_excluding<V: Volume + ?Sized>(
 	volume: &V,
 	root: &Path,
+	skip_trees: &[&str],
 ) -> io::Result<Vec<WalkEntry>> {
 	let attr = volume.stat(root).await?;
 	if attr.mode & S_IFMT != S_IFDIR {
@@ -451,6 +480,9 @@ async fn walk_with_listing<V: Volume + ?Sized>(
 			let path = relative.join(&name);
 			let attr = volume.stat(&child).await?;
 			if attr.mode & S_IFMT == S_IFDIR {
+				if should_skip_subtree(&path, skip_trees) {
+					continue;
+				}
 				pending.push((child, path.clone()));
 			}
 			out.push(WalkEntry { path, attr });

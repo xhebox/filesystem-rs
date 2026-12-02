@@ -1654,12 +1654,7 @@ impl Volume for PassthroughFs {
 		}
 		.await?;
 		if let Some(idx) = &self.index {
-			let attr = Volume::stat(self, to).await?;
-			let data = Volume::read(self, to).await?;
-			for (name, raw) in idx.notify_write(to, &attr, &data) {
-				let _result = Volume::setxattr(self, to, name, &raw, 0).await;
-			}
-			idx.persist_roots(self).await;
+			idx.index_file(self, to).await?;
 		}
 		Ok(result)
 	}
