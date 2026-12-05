@@ -200,14 +200,6 @@ impl Default for MemFs {
 }
 
 impl MemFs {
-	pub fn with_hook(mut self, hook: Arc<dyn api::VolumeHook>) -> Self {
-		if self.index.is_none() {
-			self.enable_index(IndexOptions::default());
-		}
-		self.index.as_ref().unwrap().register_hook(hook);
-		self
-	}
-
 	pub fn with_index(mut self, options: IndexOptions) -> Self {
 		self.enable_index(options);
 		self
@@ -1522,7 +1514,7 @@ impl Volume for MemFs {
 		.await?;
 		if let Some(idx) = &self.index {
 			let attr = Volume::stat(self, path).await?;
-			for (name, raw) in idx.notify_write(path, &attr, data) {
+			if let Some((name, raw)) = idx.notify_write(path, &attr, data) {
 				let _result = Volume::setxattr(self, path, name, &raw, 0).await;
 			}
 			idx.persist_roots(self).await;
