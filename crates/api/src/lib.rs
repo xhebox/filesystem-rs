@@ -18,8 +18,7 @@ pub use volume::{
 };
 
 pub use search::{
-	ContentIndex, FileSignatures, FileStamp, IndexOptions, PageSig, PathIndex, SEARCH_OVERLAP,
-	SEARCH_PAGE_SIZE, SIG_BYTES, Search, SearchIndex, SearchMatch, SearchQuery, VolumeHook,
-	XATTR_SIG_NAME, compute_file_sigs, compute_page_sig, decode_sig_xattr, encode_sig_xattr,
-	query_buckets, search_volume,
+	FileSignatures, FileStamp, IndexOptions, PageSig, SEARCH_OVERLAP, SEARCH_PAGE_SIZE, SIG_BYTES,
+	Search, SearchIndex, SearchMatch, SearchQuery, XATTR_SIG_NAME, compute_file_sigs,
+	compute_page_sig, decode_sig_xattr, encode_sig_xattr, query_buckets, search_volume,
 };

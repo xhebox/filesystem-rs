@@ -79,6 +79,8 @@ pub struct Format {
 pub struct Volume {
 	index: Option<Arc<SearchIndex>>,
 	handle: usize,
+	attr_ttl: Duration,
+	entry_ttl: Duration,
 	writeback: bool,
 	sqlite_meta: bool,
 }
@@ -188,6 +190,12 @@ pub struct MountOptions<'a> {
 	pub backup_meta: Duration,
 	pub backup_skip_trash: bool,
 
+	// --- FUSE reply caching ---
+	/// Attribute cache timeout reported in [`Fuse`] replies.
+	pub attr_ttl: Duration,
+	/// Entry (dentry) cache timeout reported in [`Fuse`] replies.
+	pub entry_ttl: Duration,
+
 	// --- Snapshot restore ---
 	/// Opaque bytes returned by [`Volume::save_state`] to adopt an existing
 	/// metadata session and restore its open FUSE handles across hosts.
@@ -231,20 +239,14 @@ impl Default for MountOptions<'_> {
 			put_timeout: Duration::from_secs(60),
 			backup_meta: Duration::ZERO,
 			backup_skip_trash: false,
+			attr_ttl: Duration::ZERO,
+			entry_ttl: Duration::ZERO,
 			restore_state: None,
 		}
 	}
 }
 
 impl Volume {
-	pub fn with_hook(mut self, hook: Arc<dyn api::VolumeHook>) -> Self {
-		if self.index.is_none() {
-			self.enable_index(IndexOptions::default());
-		}
-		self.index.as_ref().unwrap().register_hook(hook);
-		self
-	}
-
 	pub fn with_index(mut self, options: IndexOptions) -> Self {
 		self.enable_index(options);
 		self
@@ -314,6 +316,8 @@ impl Volume {
 		let subdir = options.subdir.map(CString::new).transpose().map_err(|_| {
 			io::Error::new(io::ErrorKind::InvalidInput, "the subdirectory has a NUL")
 		})?;
+		let attr_ttl = options.attr_ttl;
+		let entry_ttl = options.entry_ttl;
 		let writeback = options.writeback;
 		let (restore_ptr, restore_len) = match options.restore_state {
 			Some(bytes) if !bytes.is_empty() => (bytes.as_ptr().cast::<c_char>(), bytes.len()),
@@ -371,6 +375,8 @@ impl Volume {
 		Ok(Volume {
 			handle,
 			index: None,
+			attr_ttl,
+			entry_ttl,
 			writeback,
 			sqlite_meta,
 		})
@@ -1381,12 +1387,29 @@ fn check(code: c_int) -> io::Result<()> {
 /// One worker's whole life: take a closure, run it with the session's handle,
 /// answer on its channel.
 const ROOT_INO: u64 = 1;
-const NO_CACHE: (u64, u32) = (0, 0);
+const ATTR_BLKSIZE: u32 = 0x10000;
+const STATFS_BSIZE: u32 = 4096;
+const STATFS_NAMELEN: u32 = 255;
+
+const DIRENT_HEADER_LEN: usize = 24;
+const DIRENTPLUS_HEADER_LEN: usize = 152;
+const DIRENT_ALIGN: usize = 8;
 
 const FOPEN_DIRECT_IO: u32 = 1 << 0;
 const FOPEN_KEEP_CACHE: u32 = 1 << 1;
 const FUSE_ASYNC_READ: u32 = 1 << 0;
 const FUSE_BIG_WRITES: u32 = 1 << 5;
+const FUSE_DO_READDIRPLUS: u32 = 1 << 13;
+const FUSE_READDIRPLUS_AUTO: u32 = 1 << 14;
+#[cfg(target_os = "linux")]
+const FUSE_WANT: u32 = FUSE_ASYNC_READ
+	| FUSE_BIG_WRITES
+	| (1 << 22) // FUSE_MAX_PAGES
+	| FUSE_DO_READDIRPLUS
+	| FUSE_READDIRPLUS_AUTO;
+#[cfg(not(target_os = "linux"))]
+const FUSE_WANT: u32 =
+	FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_DO_READDIRPLUS | FUSE_READDIRPLUS_AUTO;
 
 const TYPE_REGULAR: u8 = 1;
 const TYPE_DIRECTORY: u8 = 2;
@@ -1405,7 +1428,7 @@ fn to_ctx(ctx: &Context) -> Ctx {
 }
 
 fn typ_to_mode(typ: u8) -> u32 {
-	match typ {
+	match typ & 0x7F {
 		TYPE_REGULAR => 0o100000,
 		TYPE_DIRECTORY => 0o040000,
 		TYPE_SYMLINK => 0o120000,
@@ -1418,7 +1441,7 @@ fn typ_to_mode(typ: u8) -> u32 {
 }
 
 fn typ_to_dt(typ: u8) -> u32 {
-	match typ {
+	match typ & 0x7F {
 		TYPE_REGULAR => 8,
 		TYPE_DIRECTORY => 4,
 		TYPE_SYMLINK => 10,
@@ -1430,34 +1453,126 @@ fn typ_to_dt(typ: u8) -> u32 {
 	}
 }
 
+fn timeout(duration: Duration) -> (u64, u32) {
+	(duration.as_secs(), duration.subsec_nanos())
+}
+
+fn open_flags(entry: &Entry) -> u32 {
+	if entry.attr.keep_cache != 0 {
+		FOPEN_KEEP_CACHE
+	} else {
+		FOPEN_DIRECT_IO
+	}
+}
+
+fn dirent_len(name_len: usize) -> usize {
+	(DIRENT_HEADER_LEN + name_len + DIRENT_ALIGN - 1) & !(DIRENT_ALIGN - 1)
+}
+
+fn direntplus_len(name_len: usize) -> usize {
+	(DIRENTPLUS_HEADER_LEN + name_len + DIRENT_ALIGN - 1) & !(DIRENT_ALIGN - 1)
+}
+
+fn pack_dirents(records: &[DirEntry], size: u32, plus: bool) -> Vec<usize> {
+	let limit = size as usize;
+	let mut fitted = Vec::with_capacity(records.len());
+	let mut used = 0usize;
+	for (index, record) in records.iter().enumerate() {
+		let len = if plus {
+			direntplus_len(record.name.len())
+		} else {
+			dirent_len(record.name.len())
+		};
+		if used + len > limit {
+			break;
+		}
+		used += len;
+		fitted.push(index);
+	}
+	fitted
+}
+
+fn fill_extents(
+	memory: &dyn api::Memory,
+	extents: &[api::Extent],
+	data: &[u8],
+) -> io::Result<usize> {
+	let mut copied = 0usize;
+	for extent in extents {
+		if copied == data.len() {
+			break;
+		}
+		let take = extent.len.min(data.len() - copied);
+		if take == 0 {
+			continue;
+		}
+		let range = memory.resolve(extent.offset as usize, take)?;
+		let step = take.min(range.len);
+		// SAFETY: `range` is backed by live guest memory and bounded by `step`.
+		unsafe {
+			std::ptr::copy_nonoverlapping(data[copied..].as_ptr(), range.ptr, step);
+		}
+		copied += step;
+	}
+	if copied < data.len() {
+		return Err(io::Error::new(
+			io::ErrorKind::InvalidInput,
+			"the reply has no room for the bytes the read returned",
+		));
+	}
+	Ok(copied)
+}
+
+fn gather_extents(
+	memory: &dyn api::Memory,
+	extents: &[api::Extent],
+	size: usize,
+) -> io::Result<Vec<u8>> {
+	let mut out = Vec::with_capacity(size);
+	for extent in extents {
+		if out.len() == size {
+			break;
+		}
+		let take = extent.len.min(size - out.len());
+		if take == 0 {
+			continue;
+		}
+		let range = memory.resolve(extent.offset as usize, take)?;
+		// SAFETY: `range` is backed by live guest memory and bounded by `take.min(range.len)`.
+		let bytes = unsafe { std::slice::from_raw_parts(range.ptr, take.min(range.len)) };
+		out.extend_from_slice(bytes);
+	}
+	if out.len() < size {
+		return Err(io::Error::new(
+			io::ErrorKind::InvalidInput,
+			"the request holds fewer bytes than it claims",
+		));
+	}
+	Ok(out)
+}
+
 fn wire_attr(ino: u64, attr: &Attr) -> api::Attr {
+	let length = match attr.typ & 0x7F {
+		TYPE_REGULAR | TYPE_DIRECTORY | TYPE_SYMLINK => attr.length,
+		_ => 0,
+	};
 	api::Attr {
 		ino,
-		size: attr.length,
-		blocks: attr.length.div_ceil(512),
+		size: length,
+		blocks: length.div_ceil(512),
 		atime: attr.atime.max(0) as u64,
 		mtime: attr.mtime.max(0) as u64,
 		ctime: attr.ctime.max(0) as u64,
 		atimensec: attr.atimensec,
 		mtimensec: attr.mtimensec,
 		ctimensec: attr.ctimensec,
-		mode: typ_to_mode(attr.typ) | u32::from(attr.mode & 0o7777),
+		mode: typ_to_mode(attr.typ) | u32::from(attr.mode),
 		nlink: attr.nlink,
 		uid: attr.uid,
 		gid: attr.gid,
 		rdev: attr.rdev,
-		blksize: 4096,
+		blksize: ATTR_BLKSIZE,
 		flags: u32::from(attr.flags),
-	}
-}
-
-fn wire_entry(entry: &Entry) -> api::Entry {
-	api::Entry {
-		inode: entry.ino,
-		generation: 0,
-		attr: wire_attr(entry.ino, &entry.attr),
-		attr_timeout: NO_CACHE,
-		entry_timeout: NO_CACHE,
 	}
 }
 
@@ -1850,17 +1965,53 @@ fn sync_remove_tree(
 	})
 }
 
+impl Volume {
+	async fn fuse_attr(&self, ino: u64, raw: Attr) -> api::Attr {
+		let length = self
+			.update_length(ino, raw.full != 0, raw.typ, raw.length)
+			.await
+			.unwrap_or(raw.length);
+		wire_attr(ino, &Attr { length, ..raw })
+	}
+
+	async fn fuse_entry(&self, raw: Entry) -> api::Entry {
+		api::Entry {
+			inode: raw.ino,
+			generation: 1,
+			attr: self.fuse_attr(raw.ino, raw.attr).await,
+			attr_timeout: timeout(self.attr_ttl),
+			entry_timeout: timeout(self.entry_ttl),
+		}
+	}
+
+	async fn resume_readdir(
+		&self,
+		ctx: &Context,
+		inode: u64,
+		handle: u64,
+		offset: u64,
+		fitted: usize,
+		records: usize,
+	) -> io::Result<()> {
+		if fitted == records {
+			return Ok(());
+		}
+		self.update_readdir_offset(to_ctx(ctx), inode, handle, offset + fitted as u64)
+			.await
+	}
+}
+
 impl Fuse for Volume {
 	type Inode = u64;
 	type Handle = u64;
 
 	async fn init(&self, capable: u32) -> io::Result<u32> {
-		Ok(capable & (FUSE_ASYNC_READ | FUSE_BIG_WRITES))
+		Ok(capable & FUSE_WANT)
 	}
 
 	async fn lookup(&self, ctx: &Context, parent: u64, name: &CStr) -> io::Result<api::Entry> {
 		let entry = Volume::lookup(self, to_ctx(ctx), parent, name).await?;
-		Ok(wire_entry(&entry))
+		Ok(self.fuse_entry(entry).await)
 	}
 
 	async fn forget(&self, _ctx: &Context, _inode: u64, _count: u64) {}
@@ -1874,7 +2025,7 @@ impl Fuse for Volume {
 		handle: Option<u64>,
 	) -> io::Result<(api::Attr, (u64, u32))> {
 		let attr = Volume::getattr(self, to_ctx(ctx), inode, handle.is_some()).await?;
-		Ok((wire_attr(inode, &attr), NO_CACHE))
+		Ok((self.fuse_attr(inode, attr).await, timeout(self.attr_ttl)))
 	}
 
 	async fn setattr(
@@ -1901,7 +2052,7 @@ impl Fuse for Volume {
 			attr.size,
 		)
 		.await?;
-		Ok((wire_attr(inode, &updated), NO_CACHE))
+		Ok((self.fuse_attr(inode, updated).await, timeout(self.attr_ttl)))
 	}
 
 	async fn readlink(&self, ctx: &Context, inode: u64) -> io::Result<Vec<u8>> {
@@ -1917,7 +2068,7 @@ impl Fuse for Volume {
 	) -> io::Result<api::Entry> {
 		validate_component(name.to_bytes())?;
 		let entry = Volume::symlink(self, to_ctx(ctx), linkname, parent, name).await?;
-		Ok(wire_entry(&entry))
+		Ok(self.fuse_entry(entry).await)
 	}
 
 	async fn mknod(
@@ -1931,7 +2082,7 @@ impl Fuse for Volume {
 	) -> io::Result<api::Entry> {
 		validate_component(name.to_bytes())?;
 		let entry = Volume::mknod(self, to_ctx(ctx), parent, name, mode, rdev, umask).await?;
-		Ok(wire_entry(&entry))
+		Ok(self.fuse_entry(entry).await)
 	}
 
 	async fn mkdir(
@@ -1944,7 +2095,7 @@ impl Fuse for Volume {
 	) -> io::Result<api::Entry> {
 		validate_component(name.to_bytes())?;
 		let entry = Volume::mkdir(self, to_ctx(ctx), parent, name, mode, umask).await?;
-		Ok(wire_entry(&entry))
+		Ok(self.fuse_entry(entry).await)
 	}
 
 	async fn unlink(&self, ctx: &Context, parent: u64, name: &CStr) -> io::Result<()> {
@@ -1980,17 +2131,12 @@ impl Fuse for Volume {
 	) -> io::Result<api::Entry> {
 		validate_component(newname.to_bytes())?;
 		let entry = Volume::link(self, to_ctx(ctx), inode, newparent, newname).await?;
-		Ok(wire_entry(&entry))
+		Ok(self.fuse_entry(entry).await)
 	}
 
 	async fn open(&self, ctx: &Context, inode: u64, flags: u32) -> io::Result<(u64, u32)> {
 		let (entry, fh) = Volume::open(self, to_ctx(ctx), inode, flags).await?;
-		let open_flags = if entry.attr.keep_cache != 0 {
-			FOPEN_KEEP_CACHE
-		} else {
-			FOPEN_DIRECT_IO
-		};
-		Ok((fh, open_flags))
+		Ok((fh, open_flags(&entry)))
 	}
 
 	async fn create(
@@ -2011,7 +2157,8 @@ impl Fuse for Volume {
 			args.flags,
 		)
 		.await?;
-		Ok((wire_entry(&entry), fh, FOPEN_DIRECT_IO))
+		let flags = open_flags(&entry);
+		Ok((self.fuse_entry(entry).await, fh, flags))
 	}
 
 	async fn read(
@@ -2025,19 +2172,8 @@ impl Fuse for Volume {
 	) -> io::Result<usize> {
 		let data = Volume::read(self, to_ctx(ctx), inode, handle, offset, size as usize).await?;
 		let memory = out.memory();
-		let mut copied = 0usize;
-		for extent in out.extents() {
-			let rem = data.len().saturating_sub(copied);
-			let take = extent.len.min(rem);
-			if take == 0 {
-				break;
-			}
-			let range = memory.resolve(extent.offset as usize, take)?;
-			unsafe {
-				std::ptr::copy_nonoverlapping(data[copied..].as_ptr(), range.ptr, take);
-			}
-			copied += take;
-		}
+		let extents = out.extents();
+		let copied = fill_extents(&*memory, &extents, &data)?;
 		out.written(copied)?;
 		Ok(copied)
 	}
@@ -2052,19 +2188,9 @@ impl Fuse for Volume {
 		offset: u64,
 	) -> io::Result<usize> {
 		let memory = input.memory();
-		let extents = input.extents(size as usize);
-		let mut buf = Vec::with_capacity(size as usize);
-		for extent in extents {
-			if extent.len == 0 {
-				continue;
-			}
-			let range = memory.resolve(extent.offset as usize, extent.len)?;
-			let slice = unsafe { std::slice::from_raw_parts(range.ptr, range.len) };
-			buf.extend_from_slice(slice);
-		}
-		let written = buf.len();
+		let buf = gather_extents(&*memory, &input.extents(size as usize), size as usize)?;
 		Volume::write(self, to_ctx(ctx), inode, handle, offset, buf).await?;
-		Ok(written)
+		Ok(size as usize)
 	}
 
 	async fn fallocate(
@@ -2104,15 +2230,18 @@ impl Fuse for Volume {
 
 	async fn statfs(&self, ctx: &Context, inode: u64) -> io::Result<Kstatfs> {
 		let st = Volume::statfs(self, to_ctx(ctx), inode).await?;
+		let bsize = u64::from(STATFS_BSIZE);
+		let blocks = st.total.div_ceil(bsize).max(1);
+		let avail = (st.avail / bsize).min(blocks);
 		Ok(Kstatfs {
-			blocks: st.total / 4096,
-			bfree: st.avail / 4096,
-			bavail: st.avail / 4096,
+			blocks,
+			bfree: avail,
+			bavail: avail,
 			files: st.files,
 			ffree: st.favail,
-			bsize: 4096,
-			namelen: 255,
-			frsize: 4096,
+			bsize: STATFS_BSIZE,
+			namelen: STATFS_NAMELEN,
+			frsize: STATFS_BSIZE,
 			..Kstatfs::default()
 		})
 	}
@@ -2168,16 +2297,21 @@ impl Fuse for Volume {
 		size: u32,
 		offset: u64,
 	) -> io::Result<Vec<api::DirEntry>> {
-		let (entries, _) =
+		let (records, _) =
 			Volume::readdir(self, to_ctx(ctx), inode, handle, offset, size, false).await?;
-		Ok(entries
+		let fitted = pack_dirents(&records, size, false);
+		self.resume_readdir(ctx, inode, handle, offset, fitted.len(), records.len())
+			.await?;
+		Ok(fitted
 			.into_iter()
-			.enumerate()
-			.map(|(idx, e)| api::DirEntry {
-				ino: e.ino,
-				offset: offset + (idx as u64) + 1,
-				type_: typ_to_dt(e.attr.typ),
-				name: e.name,
+			.map(|index| {
+				let record = &records[index];
+				api::DirEntry {
+					ino: record.ino,
+					offset: offset + (index as u64) + 1,
+					type_: typ_to_dt(record.attr.typ),
+					name: record.name.clone(),
+				}
 			})
 			.collect())
 	}
@@ -2190,24 +2324,29 @@ impl Fuse for Volume {
 		size: u32,
 		offset: u64,
 	) -> io::Result<Vec<(api::Entry, DirentInfo)>> {
-		let (entries, _) =
+		let (records, _) =
 			Volume::readdir(self, to_ctx(ctx), inode, handle, offset, size, true).await?;
-		Ok(entries
+		let fitted = pack_dirents(&records, size, true);
+		self.resume_readdir(ctx, inode, handle, offset, fitted.len(), records.len())
+			.await?;
+		let attr_timeout = timeout(self.attr_ttl);
+		let entry_timeout = timeout(self.entry_ttl);
+		Ok(fitted
 			.into_iter()
-			.enumerate()
-			.map(|(idx, e)| {
+			.map(|index| {
+				let record = &records[index];
 				let entry = api::Entry {
-					inode: e.ino,
-					generation: 0,
-					attr: wire_attr(e.ino, &e.attr),
-					attr_timeout: NO_CACHE,
-					entry_timeout: NO_CACHE,
+					inode: record.ino,
+					generation: 1,
+					attr: wire_attr(record.ino, &record.attr),
+					attr_timeout,
+					entry_timeout,
 				};
 				let info = DirentInfo {
-					ino: e.ino,
-					offset: offset + (idx as u64) + 1,
-					type_: typ_to_dt(e.attr.typ),
-					name: e.name,
+					ino: record.ino,
+					offset: offset + (index as u64) + 1,
+					type_: typ_to_dt(record.attr.typ),
+					name: record.name.clone(),
 				};
 				(entry, info)
 			})
@@ -2216,12 +2355,12 @@ impl Fuse for Volume {
 
 	async fn fsyncdir(
 		&self,
-		_ctx: &Context,
-		_inode: u64,
-		_datasync: bool,
-		_handle: u64,
+		ctx: &Context,
+		inode: u64,
+		datasync: bool,
+		handle: u64,
 	) -> io::Result<()> {
-		Ok(())
+		Volume::fsync(self, to_ctx(ctx), inode, handle, datasync).await
 	}
 
 	async fn releasedir(&self, ctx: &Context, inode: u64, handle: u64) -> io::Result<()> {
@@ -2455,7 +2594,7 @@ impl VolumeApi for Volume {
 		.await?;
 		if let Some(idx) = &self.index {
 			let attr = VolumeApi::stat(self, path).await?;
-			for (name, raw) in idx.notify_write(path, &attr, data) {
+			if let Some((name, raw)) = idx.notify_write(path, &attr, data) {
 				let _result = VolumeApi::setxattr(self, path, name, &raw, 0).await;
 			}
 			idx.persist_roots(self).await;
@@ -2913,7 +3052,7 @@ impl<'v> VolumeWriter<'v> for JuicefsWriter<'v> {
 			if let Some(idx) = &vol.index {
 				let attr = VolumeApi::stat(vol, &path).await?;
 				let buf = index_buf.as_deref().unwrap_or(&[]);
-				for (name, raw) in idx.notify_write(&path, &attr, buf) {
+				if let Some((name, raw)) = idx.notify_write(&path, &attr, buf) {
 					let _result = VolumeApi::setxattr(vol, &path, name, &raw, 0).await;
 				}
 				idx.persist_roots(vol).await;
@@ -2986,5 +3125,31 @@ mod tests {
 		let parts = split_path(Path::new("/a/b/c.txt")).unwrap();
 		assert_eq!(parts.len(), 3);
 		assert!(split_path(Path::new("../escape")).is_err());
+	}
+
+	#[test]
+	fn pack_dirents_honors_wire_alignment_and_budget() {
+		let records: Vec<_> = (0..10)
+			.map(|_| DirEntry {
+				ino: 0,
+				attr: Attr::default(),
+				name: b"abcd".to_vec(),
+			})
+			.collect();
+		// 24-byte dirent + 4-byte name, padded to 32.
+		assert_eq!(pack_dirents(&records, 64, false), [0, 1]);
+		assert_eq!(pack_dirents(&records, 96, false), [0, 1, 2]);
+		assert_eq!(pack_dirents(&records, 95, false), [0, 1]);
+
+		let record_len = direntplus_len(4);
+		assert!(record_len > dirent_len(4));
+		assert_eq!(
+			pack_dirents(&records, (record_len * 2) as u32, true),
+			[0, 1]
+		);
+		assert_eq!(
+			pack_dirents(&records, (record_len * 2 - 1) as u32, true),
+			[0]
+		);
 	}
 }

@@ -238,40 +238,16 @@ struct CachedFile {
 	groups: Vec<ChunkGroup>,
 }
 
-/// A derived view maintained by volume mutations and startup reconciliation.
-pub trait VolumeHook: Send + Sync {
-	fn name(&self) -> &'static str;
-	fn file_xattr(&self) -> Option<&'static CStr> {
-		None
-	}
-	fn root_xattr(&self) -> Option<&'static CStr> {
-		None
-	}
-	/// Whether a matching stamped entry is already loaded, including empty results.
-	fn contains(&self, _path: &Path, _attr: &Attr) -> bool {
-		false
-	}
-	fn on_file_write(&self, path: &Path, attr: &Attr, data: &[u8]) -> Option<Vec<u8>>;
-	fn on_file_load(&self, path: &Path, attr: &Attr, raw: &[u8]) -> bool;
-	fn on_dir(&self, _path: &Path, _attr: &Attr) {}
-	fn on_remove(&self, path: &Path);
-	fn on_rename(&self, from: &Path, to: &Path);
-	fn on_reset(&self);
-	fn export_root(&self, _root: &Path) -> Option<Vec<u8>> {
-		None
-	}
-	fn import_root(&self, _root: &Path, _raw: &[u8]) -> bool {
-		false
-	}
-}
+const XATTR_IDX_PATHS: &CStr = c"user.boxfs.idx.paths";
+const XATTR_IDX_CONTENT: &CStr = c"user.boxfs.idx.content";
 
 #[derive(Default)]
-pub struct PathIndex {
+struct PathIndex {
 	entries: Mutex<BTreeMap<PathBuf, Attr>>,
 }
 
 impl PathIndex {
-	pub fn paths_under(&self, root: &Path) -> Vec<WalkEntry> {
+	fn paths_under(&self, root: &Path) -> Vec<WalkEntry> {
 		self.entries
 			.lock()
 			.unwrap()
@@ -395,13 +371,7 @@ fn restore(magic: &[u8; 4], mut raw: &[u8]) -> Option<Vec<(PathBuf, Attr, Vec<u8
 	Some(entries)
 }
 
-impl VolumeHook for PathIndex {
-	fn name(&self) -> &'static str {
-		"paths"
-	}
-	fn root_xattr(&self) -> Option<&'static CStr> {
-		Some(c"user.boxfs.idx.paths")
-	}
+impl PathIndex {
 	fn contains(&self, path: &Path, attr: &Attr) -> bool {
 		self.entries
 			.lock()
@@ -409,36 +379,28 @@ impl VolumeHook for PathIndex {
 			.get(path)
 			.is_some_and(|a| FileStamp::from(a) == attr.into() && a.mode == attr.mode)
 	}
-	fn on_file_write(&self, path: &Path, attr: &Attr, _data: &[u8]) -> Option<Vec<u8>> {
-		self.on_dir(path, attr);
-		None
-	}
-	fn on_file_load(&self, path: &Path, attr: &Attr, _raw: &[u8]) -> bool {
-		self.on_dir(path, attr);
-		true
-	}
-	fn on_dir(&self, path: &Path, attr: &Attr) {
+	fn insert(&self, path: &Path, attr: &Attr) {
 		self.entries.lock().unwrap().insert(path.to_owned(), *attr);
 	}
-	fn on_remove(&self, path: &Path) {
+	fn remove(&self, path: &Path) {
 		self.entries
 			.lock()
 			.unwrap()
 			.retain(|p, _| !p.starts_with(path));
 	}
-	fn on_rename(&self, from: &Path, to: &Path) {
+	fn rename(&self, from: &Path, to: &Path) {
 		rename_entries(&mut self.entries.lock().unwrap(), from, to);
 	}
-	fn on_reset(&self) {
+	fn clear(&self) {
 		self.entries.lock().unwrap().clear();
 	}
-	fn export_root(&self, root: &Path) -> Option<Vec<u8>> {
-		Some(snapshot(
+	fn export_root(&self, root: &Path) -> Vec<u8> {
+		snapshot(
 			b"BXP1",
 			self.paths_under(root)
 				.into_iter()
 				.map(|e| (e.path, e.attr, Vec::new())),
-		))
+		)
 	}
 	fn import_root(&self, root: &Path, raw: &[u8]) -> bool {
 		let Some(entries) = restore(b"BXP1", raw) else {
@@ -452,7 +414,7 @@ impl VolumeHook for PathIndex {
 }
 
 #[derive(Default)]
-pub struct ContentIndex {
+struct ContentIndex {
 	cache: Mutex<BTreeMap<PathBuf, Arc<CachedFile>>>,
 }
 impl ContentIndex {
@@ -494,22 +456,10 @@ impl ContentIndex {
 			.filter(|e| e.stamp == attr.into())
 			.cloned()
 	}
-}
-
-impl VolumeHook for ContentIndex {
-	fn name(&self) -> &'static str {
-		"content"
-	}
-	fn file_xattr(&self) -> Option<&'static CStr> {
-		Some(XATTR_SIG_NAME)
-	}
-	fn root_xattr(&self) -> Option<&'static CStr> {
-		Some(c"user.boxfs.idx.content")
-	}
 	fn contains(&self, path: &Path, attr: &Attr) -> bool {
 		self.get(path, attr).is_some()
 	}
-	fn on_file_write(&self, path: &Path, attr: &Attr, data: &[u8]) -> Option<Vec<u8>> {
+	fn write(&self, path: &Path, attr: &Attr, data: &[u8]) -> Vec<u8> {
 		let sigs = if data.contains(&0) {
 			FileSignatures {
 				pages: Vec::new(),
@@ -520,29 +470,29 @@ impl VolumeHook for ContentIndex {
 		};
 		let raw = encode_sig_xattr(attr, &sigs);
 		self.cache_file(path, attr, sigs);
-		Some(raw)
+		raw
 	}
-	fn on_file_load(&self, path: &Path, attr: &Attr, raw: &[u8]) -> bool {
+	fn load(&self, path: &Path, attr: &Attr, raw: &[u8]) -> bool {
 		let Some(sigs) = decode_sig_xattr(attr, raw) else {
 			return false;
 		};
 		self.cache_file(path, attr, sigs);
 		true
 	}
-	fn on_remove(&self, path: &Path) {
+	fn remove(&self, path: &Path) {
 		self.cache
 			.lock()
 			.unwrap()
 			.retain(|p, _| !p.starts_with(path));
 	}
-	fn on_rename(&self, from: &Path, to: &Path) {
+	fn rename(&self, from: &Path, to: &Path) {
 		rename_entries(&mut self.cache.lock().unwrap(), from, to);
 	}
-	fn on_reset(&self) {
+	fn clear(&self) {
 		self.cache.lock().unwrap().clear();
 	}
-	fn export_root(&self, root: &Path) -> Option<Vec<u8>> {
-		Some(snapshot(
+	fn export_root(&self, root: &Path) -> Vec<u8> {
+		snapshot(
 			b"BXC1",
 			self.cache.lock().unwrap().iter().filter_map(|(p, f)| {
 				let relative = p.strip_prefix(root).ok()?;
@@ -555,7 +505,7 @@ impl VolumeHook for ContentIndex {
 				};
 				Some((relative.to_owned(), attr, encode_sig_xattr(&attr, &f.sigs)))
 			}),
-		))
+		)
 	}
 	fn import_root(&self, root: &Path, raw: &[u8]) -> bool {
 		let Some(entries) = restore(b"BXC1", raw) else {
@@ -568,7 +518,7 @@ impl VolumeHook for ContentIndex {
 		else {
 			return false;
 		};
-		self.on_remove(root);
+		self.remove(root);
 		for (p, a, sigs) in entries {
 			self.cache_file(&root.join(p), &a, sigs);
 		}
@@ -578,9 +528,8 @@ impl VolumeHook for ContentIndex {
 
 pub struct SearchIndex {
 	options: IndexOptions,
-	paths: Arc<PathIndex>,
-	content: Arc<ContentIndex>,
-	custom_hooks: Mutex<Vec<Arc<dyn VolumeHook>>>,
+	paths: PathIndex,
+	content: ContentIndex,
 	reconciled_roots: Mutex<BTreeSet<PathBuf>>,
 	reconciliation: asyncband::mutex::Mutex<()>,
 }
@@ -588,24 +537,14 @@ impl SearchIndex {
 	pub fn new(options: IndexOptions) -> Self {
 		Self {
 			options,
-			paths: Arc::default(),
-			content: Arc::default(),
-			custom_hooks: Mutex::default(),
+			paths: PathIndex::default(),
+			content: ContentIndex::default(),
 			reconciled_roots: Mutex::default(),
 			reconciliation: asyncband::mutex::Mutex::new(()),
 		}
 	}
 	pub fn options(&self) -> &IndexOptions {
 		&self.options
-	}
-	pub fn register_hook(&self, hook: Arc<dyn VolumeHook>) {
-		self.custom_hooks.lock().unwrap().push(hook);
-		self.reconciled_roots.lock().unwrap().clear();
-	}
-	fn hooks(&self) -> Vec<Arc<dyn VolumeHook>> {
-		let mut hooks: Vec<Arc<dyn VolumeHook>> = vec![self.paths.clone(), self.content.clone()];
-		hooks.extend(self.custom_hooks.lock().unwrap().iter().cloned());
-		hooks
 	}
 	fn path_is_skipped(&self, path: &Path) -> bool {
 		if self.options.skip_trees.is_empty() {
@@ -619,32 +558,21 @@ impl SearchIndex {
 		path: &Path,
 		attr: &Attr,
 		data: &[u8],
-	) -> Vec<(&'static CStr, Vec<u8>)> {
+	) -> Option<(&'static CStr, Vec<u8>)> {
 		if !self.options.enabled || self.path_is_skipped(path) {
-			return Vec::new();
+			return None;
 		}
 		if attr.mode & 0o170000 != 0o100000
 			|| attr.size == 0
 			|| attr.size > self.options.max_file_size
 		{
-			self.paths.on_dir(path, attr);
-			self.content.on_remove(path);
-			for h in self.custom_hooks.lock().unwrap().iter() {
-				h.on_remove(path);
-			}
-			return Vec::new();
+			self.paths.insert(path, attr);
+			self.content.remove(path);
+			return None;
 		}
-		self.hooks()
-			.into_iter()
-			.filter_map(|h| {
-				let raw = h.on_file_write(path, attr, data)?;
-				if self.options.persist_xattr {
-					Some((h.file_xattr()?, raw))
-				} else {
-					None
-				}
-			})
-			.collect()
+		self.paths.insert(path, attr);
+		let raw = self.content.write(path, attr, data);
+		self.options.persist_xattr.then_some((XATTR_SIG_NAME, raw))
 	}
 	/// Update `path` in the index after an out-of-band mutation (such as
 	/// [`Volume::copy`]), reading file contents only when `attr.size` is non-zero
@@ -663,7 +591,7 @@ impl SearchIndex {
 			return Ok(());
 		}
 		let data = v.read(path).await?;
-		for (name, raw) in self.notify_write(path, &attr, &data) {
+		if let Some((name, raw)) = self.notify_write(path, &attr, &data) {
 			let _result = v.setxattr(path, name, &raw, 0).await;
 		}
 		self.persist_roots(v).await;
@@ -673,25 +601,20 @@ impl SearchIndex {
 		if !self.options.enabled || self.path_is_skipped(path) {
 			return;
 		}
-		for h in self.hooks() {
-			h.on_dir(path, attr);
-		}
+		self.paths.insert(path, attr);
 	}
 	pub fn notify_remove(&self, path: &Path) {
-		for h in self.hooks() {
-			h.on_remove(path);
-		}
+		self.paths.remove(path);
+		self.content.remove(path);
 	}
 	pub fn notify_rename(&self, from: &Path, to: &Path) {
-		for h in self.hooks() {
-			h.on_rename(from, to);
-		}
+		self.paths.rename(from, to);
+		self.content.rename(from, to);
 	}
 	pub fn notify_reset(&self) {
 		self.reconciled_roots.lock().unwrap().clear();
-		for h in self.hooks() {
-			h.on_reset();
-		}
+		self.paths.clear();
+		self.content.clear();
 	}
 	pub fn clear(&self) {
 		self.notify_reset();
@@ -704,7 +627,7 @@ impl SearchIndex {
 		self.notify_remove(path);
 	}
 	pub fn insert(&self, path: &Path, attr: &Attr, sigs: FileSignatures) {
-		self.paths.on_dir(path, attr);
+		self.paths.insert(path, attr);
 		self.content.cache_file(path, attr, sigs);
 	}
 	/// Persist current reconciled roots after a successful mutation, without walking.
@@ -724,13 +647,10 @@ impl SearchIndex {
 		}
 	}
 	async fn persist_root<V: Volume + ?Sized>(&self, v: &V, root: &Path) {
-		for hook in self.hooks() {
-			if let Some(name) = hook.root_xattr()
-				&& let Some(raw) = hook.export_root(root)
-			{
-				let _result = v.setxattr(root, name, &raw, 0).await;
-			}
-		}
+		let paths_raw = self.paths.export_root(root);
+		let _result = v.setxattr(root, XATTR_IDX_PATHS, &paths_raw, 0).await;
+		let content_raw = self.content.export_root(root);
+		let _result = v.setxattr(root, XATTR_IDX_CONTENT, &content_raw, 0).await;
 	}
 	pub async fn ensure_reconciled<V: Volume + ?Sized>(
 		&self,
@@ -744,17 +664,17 @@ impl SearchIndex {
 		if self.reconciled_roots.lock().unwrap().contains(root) {
 			return Ok(());
 		}
-		let hooks = self.hooks();
 		let mut changed = false;
-		for h in &hooks {
-			if self.options.persist_xattr
-				&& let Some(name) = h.root_xattr()
-			{
-				if let Ok(raw) = v.getxattr(root, name).await {
-					changed |= !h.import_root(root, &raw);
-				} else {
-					changed = true;
-				}
+		if self.options.persist_xattr {
+			if let Ok(raw) = v.getxattr(root, XATTR_IDX_PATHS).await {
+				changed |= !self.paths.import_root(root, &raw);
+			} else {
+				changed = true;
+			}
+			if let Ok(raw) = v.getxattr(root, XATTR_IDX_CONTENT).await {
+				changed |= !self.content.import_root(root, &raw);
+			} else {
+				changed = true;
 			}
 		}
 		let entries = v.walk_excluding(root, self.options.skip_trees).await?;
@@ -781,53 +701,34 @@ impl SearchIndex {
 			}
 			if attr.mode & 0o170000 != 0o100000 {
 				changed |= !same;
-				for h in &hooks {
-					h.on_dir(&path, &attr);
-				}
+				self.paths.insert(&path, &attr);
 				continue;
 			}
 			if attr.size == 0 || attr.size > self.options.max_file_size {
 				changed |= !same;
 				if !same {
-					self.content.on_remove(&path);
-					for h in self.custom_hooks.lock().unwrap().iter() {
-						h.on_remove(&path);
-					}
+					self.content.remove(&path);
 				}
-				self.paths.on_dir(&path, &attr);
+				self.paths.insert(&path, &attr);
 				continue;
 			}
-			if same && hooks.iter().all(|h| h.contains(&path, &attr)) {
+			if same && self.content.contains(&path, &attr) {
 				continue;
 			}
 			changed = true;
-			self.paths.on_dir(&path, &attr);
-			let mut missing = Vec::new();
-			for h in &hooks {
-				if h.contains(&path, &attr) {
-					continue;
-				}
-				if self.options.persist_xattr
-					&& let Some(name) = h.file_xattr()
-					&& let Ok(raw) = v.getxattr(&path, name).await
-					&& h.on_file_load(&path, &attr, &raw)
-				{
-					continue;
-				}
-				missing.push(h);
-			}
-			if !missing.is_empty() {
+			self.paths.insert(&path, &attr);
+			let loaded = self.content.contains(&path, &attr)
+				|| (self.options.persist_xattr
+					&& v.getxattr(&path, XATTR_SIG_NAME)
+						.await
+						.is_ok_and(|raw| self.content.load(&path, &attr, &raw)));
+			if !loaded {
 				let data = v.read(&path).await?;
-				for h in missing {
-					if let Some(raw) = h.on_file_write(&path, &attr, &data)
-						&& self.options.persist_xattr
-						&& let Some(name) = h.file_xattr()
-					{
-						let _result = v.setxattr(&path, name, &raw, 0).await;
-					}
+				let raw = self.content.write(&path, &attr, &data);
+				if self.options.persist_xattr {
+					let _result = v.setxattr(&path, XATTR_SIG_NAME, &raw, 0).await;
 				}
 			}
-			self.paths.on_dir(&path, &attr);
 		}
 		if changed && self.options.persist_xattr {
 			self.persist_root(v, root).await;

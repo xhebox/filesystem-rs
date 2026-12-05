@@ -378,6 +378,289 @@ pub trait Fuse {
 	}
 }
 
+impl<F: Fuse + ?Sized> Fuse for Arc<F> {
+	type Inode = F::Inode;
+	type Handle = F::Handle;
+
+	async fn init(&self, capable: u32) -> io::Result<u32> {
+		(**self).init(capable).await
+	}
+
+	async fn lookup(&self, ctx: &Context, parent: Self::Inode, name: &CStr) -> io::Result<Entry> {
+		(**self).lookup(ctx, parent, name).await
+	}
+
+	async fn forget(&self, ctx: &Context, inode: Self::Inode, count: u64) {
+		(**self).forget(ctx, inode, count).await
+	}
+
+	async fn batch_forget(&self, ctx: &Context, requests: Vec<(Self::Inode, u64)>) {
+		(**self).batch_forget(ctx, requests).await
+	}
+
+	async fn getattr(
+		&self,
+		ctx: &Context,
+		inode: Self::Inode,
+		handle: Option<Self::Handle>,
+	) -> io::Result<(Attr, (u64, u32))> {
+		(**self).getattr(ctx, inode, handle).await
+	}
+
+	async fn setattr(
+		&self,
+		ctx: &Context,
+		inode: Self::Inode,
+		attr: Attr,
+		handle: Option<Self::Handle>,
+		valid: u32,
+	) -> io::Result<(Attr, (u64, u32))> {
+		(**self).setattr(ctx, inode, attr, handle, valid).await
+	}
+
+	async fn readlink(&self, ctx: &Context, inode: Self::Inode) -> io::Result<Vec<u8>> {
+		(**self).readlink(ctx, inode).await
+	}
+
+	async fn symlink(
+		&self,
+		ctx: &Context,
+		linkname: &CStr,
+		parent: Self::Inode,
+		name: &CStr,
+	) -> io::Result<Entry> {
+		(**self).symlink(ctx, linkname, parent, name).await
+	}
+
+	async fn mknod(
+		&self,
+		ctx: &Context,
+		parent: Self::Inode,
+		name: &CStr,
+		mode: u32,
+		rdev: u32,
+		umask: u32,
+	) -> io::Result<Entry> {
+		(**self).mknod(ctx, parent, name, mode, rdev, umask).await
+	}
+
+	async fn mkdir(
+		&self,
+		ctx: &Context,
+		parent: Self::Inode,
+		name: &CStr,
+		mode: u32,
+		umask: u32,
+	) -> io::Result<Entry> {
+		(**self).mkdir(ctx, parent, name, mode, umask).await
+	}
+
+	async fn unlink(&self, ctx: &Context, parent: Self::Inode, name: &CStr) -> io::Result<()> {
+		(**self).unlink(ctx, parent, name).await
+	}
+
+	async fn rmdir(&self, ctx: &Context, parent: Self::Inode, name: &CStr) -> io::Result<()> {
+		(**self).rmdir(ctx, parent, name).await
+	}
+
+	async fn rename(
+		&self,
+		ctx: &Context,
+		olddir: Self::Inode,
+		oldname: &CStr,
+		newdir: Self::Inode,
+		newname: &CStr,
+		flags: u32,
+	) -> io::Result<()> {
+		(**self)
+			.rename(ctx, olddir, oldname, newdir, newname, flags)
+			.await
+	}
+
+	async fn link(
+		&self,
+		ctx: &Context,
+		inode: Self::Inode,
+		newparent: Self::Inode,
+		newname: &CStr,
+	) -> io::Result<Entry> {
+		(**self).link(ctx, inode, newparent, newname).await
+	}
+
+	async fn open(
+		&self,
+		ctx: &Context,
+		inode: Self::Inode,
+		flags: u32,
+	) -> io::Result<(Self::Handle, u32)> {
+		(**self).open(ctx, inode, flags).await
+	}
+
+	async fn create(
+		&self,
+		ctx: &Context,
+		parent: Self::Inode,
+		name: &CStr,
+		args: CreateArgs,
+	) -> io::Result<(Entry, Self::Handle, u32)> {
+		(**self).create(ctx, parent, name, args).await
+	}
+
+	async fn read(
+		&self,
+		ctx: &Context,
+		inode: Self::Inode,
+		handle: Self::Handle,
+		w: &mut dyn ZeroCopyWriter,
+		size: u32,
+		offset: u64,
+	) -> io::Result<usize> {
+		(**self).read(ctx, inode, handle, w, size, offset).await
+	}
+
+	async fn write(
+		&self,
+		ctx: &Context,
+		inode: Self::Inode,
+		handle: Self::Handle,
+		r: &mut dyn ZeroCopyReader,
+		size: u32,
+		offset: u64,
+	) -> io::Result<usize> {
+		(**self).write(ctx, inode, handle, r, size, offset).await
+	}
+
+	async fn fallocate(
+		&self,
+		ctx: &Context,
+		inode: Self::Inode,
+		handle: Self::Handle,
+		offset: u64,
+		length: u64,
+		mode: u32,
+	) -> io::Result<()> {
+		(**self)
+			.fallocate(ctx, inode, handle, offset, length, mode)
+			.await
+	}
+
+	async fn flush(
+		&self,
+		ctx: &Context,
+		inode: Self::Inode,
+		handle: Self::Handle,
+	) -> io::Result<()> {
+		(**self).flush(ctx, inode, handle).await
+	}
+
+	async fn fsync(
+		&self,
+		ctx: &Context,
+		inode: Self::Inode,
+		datasync: bool,
+		handle: Self::Handle,
+	) -> io::Result<()> {
+		(**self).fsync(ctx, inode, datasync, handle).await
+	}
+
+	async fn release(
+		&self,
+		ctx: &Context,
+		inode: Self::Inode,
+		flags: u32,
+		handle: Self::Handle,
+	) -> io::Result<()> {
+		(**self).release(ctx, inode, flags, handle).await
+	}
+
+	async fn statfs(&self, ctx: &Context, inode: Self::Inode) -> io::Result<Kstatfs> {
+		(**self).statfs(ctx, inode).await
+	}
+
+	async fn setxattr(
+		&self,
+		ctx: &Context,
+		inode: Self::Inode,
+		name: &CStr,
+		value: &[u8],
+		flags: u32,
+	) -> io::Result<()> {
+		(**self).setxattr(ctx, inode, name, value, flags).await
+	}
+
+	async fn getxattr(
+		&self,
+		ctx: &Context,
+		inode: Self::Inode,
+		name: &CStr,
+		size: u32,
+	) -> io::Result<GetxattrReply> {
+		(**self).getxattr(ctx, inode, name, size).await
+	}
+
+	async fn listxattr(
+		&self,
+		ctx: &Context,
+		inode: Self::Inode,
+		size: u32,
+	) -> io::Result<ListxattrReply> {
+		(**self).listxattr(ctx, inode, size).await
+	}
+
+	async fn removexattr(&self, ctx: &Context, inode: Self::Inode, name: &CStr) -> io::Result<()> {
+		(**self).removexattr(ctx, inode, name).await
+	}
+
+	async fn opendir(&self, ctx: &Context, inode: Self::Inode) -> io::Result<Self::Handle> {
+		(**self).opendir(ctx, inode).await
+	}
+
+	async fn readdir(
+		&self,
+		ctx: &Context,
+		inode: Self::Inode,
+		handle: Self::Handle,
+		size: u32,
+		offset: u64,
+	) -> io::Result<Vec<DirEntry>> {
+		(**self).readdir(ctx, inode, handle, size, offset).await
+	}
+
+	async fn readdirplus(
+		&self,
+		ctx: &Context,
+		inode: Self::Inode,
+		handle: Self::Handle,
+		size: u32,
+		offset: u64,
+	) -> io::Result<Vec<(Entry, DirentInfo)>> {
+		(**self).readdirplus(ctx, inode, handle, size, offset).await
+	}
+
+	async fn fsyncdir(
+		&self,
+		ctx: &Context,
+		inode: Self::Inode,
+		datasync: bool,
+		handle: Self::Handle,
+	) -> io::Result<()> {
+		(**self).fsyncdir(ctx, inode, datasync, handle).await
+	}
+
+	async fn releasedir(
+		&self,
+		ctx: &Context,
+		inode: Self::Inode,
+		handle: Self::Handle,
+	) -> io::Result<()> {
+		(**self).releasedir(ctx, inode, handle).await
+	}
+
+	async fn access(&self, ctx: &Context, inode: Self::Inode, mask: u32) -> io::Result<()> {
+		(**self).access(ctx, inode, mask).await
+	}
+}
+
 /// Arguments of a CREATE request.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CreateArgs {
