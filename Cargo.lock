@@ -194,9 +194,9 @@ dependencies = [
 
 [[package]]
 name = "completion-async"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b4be3a86a98c811692af35d71eafb8cd2a7dec4c2a4a328824571c68405a550"
+checksum = "a28b8b127d544e45faf6df37d27d6a5cf6e42d93f07580e32d1407d67b8b5403"
 dependencies = [
  "completion-backend",
  "crossbeam-queue",
@@ -211,9 +211,9 @@ dependencies = [
 
 [[package]]
 name = "completion-backend"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8351e75ddac70a57801456285c3c4472e11bda073dcb30d735230fee74703146"
+checksum = "a38963d1b3b4e60a7584c1cc3757c43366e3a08401031a6b35c18af37587e7b1"
 dependencies = [
  "blocking",
  "enum_dispatch",
@@ -349,7 +349,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -876,7 +876,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

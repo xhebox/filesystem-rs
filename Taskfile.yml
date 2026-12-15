@@ -22,6 +22,13 @@ tasks:
     cmds:
       - cargo clippy --all-targets --locked --target {{.TARGET}} {{.CLI_ARGS}}
 
+  bench:
+    desc: "Benchmark localpath I/O (PROFILE=release task bench)"
+    vars:
+      PROFILE: '{{default "release" .PROFILE}}'
+    cmds:
+      - NEXTEST_EXPERIMENTAL_BENCHMARKS=1 cargo nextest bench --locked --cargo-profile {{.PROFILE}} --no-capture -p boxfs-localpath --bench io_bench {{.CLI_ARGS}}
+
   test:
     desc: "Run every test on the host"
     deps: [juicefs]

@@ -38,4 +38,7 @@ std::cfg_select! {
 pub use imp::PassthroughFs;
 
 #[cfg(all(test, unix))]
+mod guest;
+
+#[cfg(all(test, unix))]
 mod tests;

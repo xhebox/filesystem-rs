@@ -3,20 +3,16 @@
 	reason = "the tests drive one request at a time on this thread, and nothing else borrows the state meanwhile"
 )]
 
+use crate::guest::Guest;
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::future::Future;
 use std::io;
 use std::os::unix::fs::symlink;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use api::{
-	Attr, Context, DiffKind, Fuse, Memory, MemoryRange, SubVolume, Volume, ZeroCopyWriter,
-	diff_trees,
-};
-use completion::AsIoVec;
+use api::{Attr, Context, DiffKind, Extent, Fuse, SubVolume, Volume, diff_trees};
 
 use crate::PassthroughFs;
 use crate::abi::{FATTR_ATIME, FATTR_MODE, FATTR_MTIME, FATTR_SIZE, ROOT_ID};
@@ -510,67 +506,70 @@ fn a_directory_lists_every_entry_across_batches() {
 	assert_eq!(seen, names, "the listing dropped entries");
 }
 
-/// A completion-owned allocation that is its own guest memory, so the
-/// back-end's reads land in it.
-struct Bytes(completion::Buffer);
-
-// SAFETY: the buffer owns one allocation that never moves, and `resolve`
-// bounds-checks every range against it.
-unsafe impl Memory for Bytes {
-	fn resolve(&self, offset: usize, len: usize) -> io::Result<MemoryRange> {
-		let whole = self.0.as_iovec();
-		if offset.checked_add(len).is_none_or(|end| end > whole.len) {
-			return Err(io::Error::new(
-				io::ErrorKind::InvalidInput,
-				"range outside the buffer",
-			));
-		}
-		Ok(MemoryRange {
-			// SAFETY: the range was just checked to lie inside the allocation.
-			ptr: unsafe { whole.ptr.add(offset) },
-			len,
-		})
+#[test]
+fn vectored_io_crosses_iov_limit_and_stops_at_eof() {
+	let (_dir, path, root) = root();
+	fs::write(path.join("file"), b"!").unwrap();
+	let fs = filesystem(root, false);
+	let ctx = Context::default();
+	let ino = run(fs.lookup(&ctx, ROOT_ID, c"file")).unwrap().inode;
+	let (fh, _) = run(fs.open(&ctx, ino, libc::O_RDWR as u32)).unwrap();
+	let mut guest = Guest::new(
+		2052,
+		(0..1026)
+			.map(|i| Extent {
+				offset: i * 2,
+				len: 1,
+			})
+			.collect(),
+	);
+	let data: Vec<_> = (0..1025).map(|i| i as u8).collect();
+	for (i, b) in data.iter().enumerate() {
+		guest.bytes()[2 * i] = *b;
 	}
+	assert_eq!(
+		run(Fuse::write(&fs, &ctx, ino, fh, &mut guest, 1025, 1)).unwrap(),
+		1025
+	);
+	assert_eq!(&fs::read(path.join("file")).unwrap()[1..], data);
+	guest.bytes().fill(0xaa);
+	assert_eq!(
+		run(Fuse::read(&fs, &ctx, ino, fh, &mut guest, 1026, 1)).unwrap(),
+		1025
+	);
+	assert_eq!(guest.written, 1025);
+	for (i, b) in data.iter().enumerate() {
+		assert_eq!(&guest.bytes()[2 * i..2 * i + 2], &[*b, 0xaa]);
+	}
+	assert_eq!(guest.bytes()[2050], 0xaa);
 }
 
-/// A reply body over a plain buffer, the shape the back-end writes into.
-struct Buffer {
-	memory: Arc<Bytes>,
-	written: usize,
-}
-
-impl Buffer {
-	fn new(len: usize) -> Buffer {
-		Buffer {
-			memory: Arc::new(Bytes(completion::Buffer::zeroed(len))),
-			written: 0,
-		}
-	}
-
-	fn bytes(&self) -> Vec<u8> {
-		let whole = self.memory.0.as_iovec();
-		// SAFETY: the allocation is `whole.len` zeroed bytes that `self` owns,
-		// and `written` never exceeds that.
-		unsafe { std::slice::from_raw_parts(whole.ptr, self.written) }.to_vec()
-	}
-}
-
-impl ZeroCopyWriter for Buffer {
-	fn memory(&self) -> Arc<dyn Memory> {
-		self.memory.clone()
-	}
-
-	fn extents(&self) -> Vec<api::Extent> {
-		vec![api::Extent {
-			offset: 0,
-			len: self.memory.0.len(),
-		}]
-	}
-
-	fn written(&mut self, count: usize) -> io::Result<()> {
-		self.written = count;
-		Ok(())
-	}
+#[test]
+fn invalid_adjacent_extent_preserves_valid_prefix() {
+	let (_dir, path, root) = root();
+	fs::write(path.join("file"), b"abcd").unwrap();
+	let fs = filesystem(root, false);
+	let ctx = Context::default();
+	let ino = run(fs.lookup(&ctx, ROOT_ID, c"file")).unwrap().inode;
+	let (fh, _) = run(fs.open(&ctx, ino, libc::O_RDWR as u32)).unwrap();
+	let mut guest = Guest::new(
+		2,
+		vec![
+			Extent { offset: 0, len: 2 },
+			Extent { offset: 2, len: 2 },
+			Extent { offset: 0, len: 1 },
+		],
+	);
+	assert_eq!(
+		run(Fuse::read(&fs, &ctx, ino, fh, &mut guest, 5, 0)).unwrap(),
+		2
+	);
+	guest.extents.insert(0, Extent::default());
+	assert_eq!(
+		run(Fuse::write(&fs, &ctx, ino, fh, &mut guest, 5, 2)).unwrap(),
+		2
+	);
+	assert_eq!(fs::read(path.join("file")).unwrap(), b"abab");
 }
 
 /// A read that runs past the end of the file is a short READ, not an error:
@@ -588,7 +587,10 @@ fn a_read_past_the_end_of_a_file_is_a_short_count() {
 		.unwrap()
 		.unwrap()
 		.0;
-	let mut out = Buffer::new(16);
+	let mut out = Guest::new(
+		16,
+		vec![Extent { offset: 0, len: 2 }, Extent { offset: 5, len: 11 }],
+	);
 	let count = completion::block_on(Fuse::read(
 		&fs,
 		&context,
@@ -601,7 +603,8 @@ fn a_read_past_the_end_of_a_file_is_a_short_count() {
 	.unwrap()
 	.unwrap();
 	assert_eq!(count, 4);
-	assert_eq!(out.bytes(), b"four");
+	assert_eq!(&out.bytes()[..2], b"fo");
+	assert_eq!(&out.bytes()[5..8], b"urZ");
 }
 
 #[test]
