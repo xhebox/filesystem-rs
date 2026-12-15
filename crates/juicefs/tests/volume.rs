@@ -226,7 +226,7 @@ fn format_and_mount_isolated_sqlite_volumes() {
 		..Default::default()
 	};
 	{
-		let vol_a = boxfs_juicefs::Volume::mount(&meta_a, options_a).unwrap();
+		let vol_a = boxfs_juicefs::Volume::mount(&meta_a, options_a.clone()).unwrap();
 		let vol_b = boxfs_juicefs::Volume::mount(&meta_b, options_b).unwrap();
 		run(Volume::write(
 			&vol_a,
@@ -247,7 +247,7 @@ fn format_and_mount_isolated_sqlite_volumes() {
 
 	// Re-mount vol_a after drop to verify native persistence.
 	{
-		let vol_a = boxfs_juicefs::Volume::mount(&meta_a, options_a).unwrap();
+		let vol_a = boxfs_juicefs::Volume::mount(&meta_a, options_a.clone()).unwrap();
 		assert_eq!(
 			run(Volume::read(&vol_a, Path::new("/secret.txt"))),
 			b"alice-only"
@@ -285,14 +285,14 @@ fn format_and_mount_isolated_sqlite_volumes() {
 			MountOptions {
 				read_only,
 				subdir: Some(subdir),
-				..options_a
+				..options_a.clone()
 			},
 		)
 	};
 	assert!(mount_subdir("/missing", true).is_err());
 	let a = mount_subdir("/a", false).unwrap();
 	let b = mount_subdir("/b", false).unwrap();
-	let root = boxfs_juicefs::Volume::mount(&meta_a, options_a).unwrap();
+	let root = boxfs_juicefs::Volume::mount(&meta_a, options_a.clone()).unwrap();
 	run(Volume::write(&a, Path::new("/marker"), b"a"));
 	run(Volume::write(&b, Path::new("/marker"), b"b"));
 	assert_eq!(run(Volume::read(&root, Path::new("/a/marker"))), b"a");
@@ -563,6 +563,108 @@ fn save_and_restore_preserves_open_handles_and_sustained_unlinked_files() {
 	run(vol_b.releasedir(ctx, 1, dir_fh));
 	drop(vol_b);
 	drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn block_cache_survives_remount() {
+	use boxfs_juicefs::{BlockCache, DiskBlockCache, Format, Volume as Jfs};
+	use std::io;
+	use std::sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering::Relaxed},
+	};
+	struct Counting {
+		disk: DiskBlockCache,
+		puts: AtomicUsize,
+		hits: AtomicUsize,
+	}
+	impl BlockCache for Counting {
+		fn get(&self, s: &str, k: &str, o: u64, l: i64) -> io::Result<Option<Vec<u8>>> {
+			let data = self.disk.get(s, k, o, l)?;
+			if data.is_some() {
+				self.hits.fetch_add(1, Relaxed);
+			}
+			Ok(data)
+		}
+		fn put(&self, s: &str, k: &str, data: &[u8]) -> io::Result<()> {
+			self.disk.put(s, k, data)?;
+			self.puts.fetch_add(1, Relaxed);
+			Ok(())
+		}
+		fn delete(&self, s: &str, k: &str) -> io::Result<()> {
+			self.disk.delete(s, k)
+		}
+	}
+	let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+	fs::create_dir_all(&base).unwrap();
+	let dir = tempfile::tempdir_in(base).unwrap();
+	let bucket = dir.path().join("objects");
+	fs::create_dir(&bucket).unwrap();
+	let meta = format!("sqlite3://{}", dir.path().join("meta.db").display());
+	Jfs::format(
+		&meta,
+		&Format {
+			name: "blockcache".into(),
+			storage: "file".into(),
+			bucket: bucket.display().to_string(),
+			..Default::default()
+		},
+	)
+	.unwrap();
+	let root = dir.path().join("cache");
+	let cache = Arc::new(Counting {
+		disk: DiskBlockCache::new(&root, 32 << 20),
+		puts: AtomicUsize::default(),
+		hits: AtomicUsize::default(),
+	});
+	let options = || MountOptions::default().block_cache(cache.clone());
+	assert!(
+		Jfs::mount(
+			&meta,
+			MountOptions {
+				restore_state: Some(b"invalid"),
+				..options()
+			}
+		)
+		.is_err()
+	);
+	assert_eq!(Arc::strong_count(&cache), 1);
+	let v = Jfs::mount(&meta, options()).unwrap();
+	let scope = v.cache_scope().to_owned();
+	assert!(!scope.is_empty());
+	let path = Path::new("/file");
+	run(Volume::write(&v, path, b"persistent data"));
+	let state = run(v.save_state());
+	assert!(!state.is_empty());
+	drop(v);
+	assert_eq!(Arc::strong_count(&cache), 1);
+	assert!(cache.puts.load(Relaxed) > 0);
+	assert_eq!(cache.disk.scope_dir(&scope), root.join(&scope));
+	assert!(root.join(&scope).join("blocks").is_dir());
+	let v = Jfs::mount(
+		&meta,
+		MountOptions {
+			restore_state: Some(&state),
+			..options()
+		},
+	)
+	.unwrap();
+	assert_eq!(v.cache_scope(), scope);
+	assert_eq!(run(Volume::read(&v, path)), b"persistent data");
+	assert!(cache.hits.load(Relaxed) > 0);
+	drop(v);
+	fs::remove_dir_all(root.join(&scope)).unwrap();
+	let puts = cache.puts.load(Relaxed);
+	let v = Jfs::mount(&meta, options()).unwrap();
+	assert_eq!(run(Volume::read_range(&v, path, 1, 3)), b"ers");
+	assert!(cache.puts.load(Relaxed) > puts);
+	drop(v);
+	// A regular file in place of the scope breaks both get and put.
+	fs::remove_dir_all(root.join(&scope)).unwrap();
+	fs::write(root.join(&scope), b"blocked").unwrap();
+	let v = Jfs::mount(&meta, options()).unwrap();
+	assert_eq!(run(Volume::read(&v, path)), b"persistent data");
+	run(Volume::write(&v, Path::new("/another"), b"upstream"));
 }
 
 #[test]

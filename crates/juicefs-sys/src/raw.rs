@@ -137,6 +137,91 @@ const _: () = {
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct juicefs_block {
+	pub data: *const u8,
+	pub len: usize,
+	pub handle: *mut ::std::os::raw::c_void,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+	["Size of juicefs_block"][::std::mem::size_of::<juicefs_block>() - 24usize];
+	["Alignment of juicefs_block"][::std::mem::align_of::<juicefs_block>() - 8usize];
+	["Offset of field: juicefs_block::data"][::std::mem::offset_of!(juicefs_block, data) - 0usize];
+	["Offset of field: juicefs_block::len"][::std::mem::offset_of!(juicefs_block, len) - 8usize];
+	["Offset of field: juicefs_block::handle"]
+		[::std::mem::offset_of!(juicefs_block, handle) - 16usize];
+};
+impl Default for juicefs_block {
+	fn default() -> Self {
+		let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+		unsafe {
+			::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+			s.assume_init()
+		}
+	}
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct juicefs_block_cache_ops {
+	pub ctx: *mut ::std::os::raw::c_void,
+	pub get: ::std::option::Option<
+		unsafe extern "C" fn(
+			arg1: *mut ::std::os::raw::c_void,
+			arg2: *const ::std::os::raw::c_char,
+			arg3: *const ::std::os::raw::c_char,
+			arg4: u64,
+			arg5: i64,
+			arg6: *mut juicefs_block,
+		) -> ::std::os::raw::c_int,
+	>,
+	pub put: ::std::option::Option<
+		unsafe extern "C" fn(
+			arg1: *mut ::std::os::raw::c_void,
+			arg2: *const ::std::os::raw::c_char,
+			arg3: *const ::std::os::raw::c_char,
+			arg4: *const u8,
+			arg5: usize,
+		) -> ::std::os::raw::c_int,
+	>,
+	pub del: ::std::option::Option<
+		unsafe extern "C" fn(
+			arg1: *mut ::std::os::raw::c_void,
+			arg2: *const ::std::os::raw::c_char,
+			arg3: *const ::std::os::raw::c_char,
+		) -> ::std::os::raw::c_int,
+	>,
+	pub release: ::std::option::Option<unsafe extern "C" fn(arg1: *mut ::std::os::raw::c_void)>,
+	pub drop: ::std::option::Option<unsafe extern "C" fn(arg1: *mut ::std::os::raw::c_void)>,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+	["Size of juicefs_block_cache_ops"][::std::mem::size_of::<juicefs_block_cache_ops>() - 48usize];
+	["Alignment of juicefs_block_cache_ops"]
+		[::std::mem::align_of::<juicefs_block_cache_ops>() - 8usize];
+	["Offset of field: juicefs_block_cache_ops::ctx"]
+		[::std::mem::offset_of!(juicefs_block_cache_ops, ctx) - 0usize];
+	["Offset of field: juicefs_block_cache_ops::get"]
+		[::std::mem::offset_of!(juicefs_block_cache_ops, get) - 8usize];
+	["Offset of field: juicefs_block_cache_ops::put"]
+		[::std::mem::offset_of!(juicefs_block_cache_ops, put) - 16usize];
+	["Offset of field: juicefs_block_cache_ops::del"]
+		[::std::mem::offset_of!(juicefs_block_cache_ops, del) - 24usize];
+	["Offset of field: juicefs_block_cache_ops::release"]
+		[::std::mem::offset_of!(juicefs_block_cache_ops, release) - 32usize];
+	["Offset of field: juicefs_block_cache_ops::drop"]
+		[::std::mem::offset_of!(juicefs_block_cache_ops, drop) - 40usize];
+};
+impl Default for juicefs_block_cache_ops {
+	fn default() -> Self {
+		let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+		unsafe {
+			::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+			s.assume_init()
+		}
+	}
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct juicefs_mount_options {
 	pub cache_dir: *const ::std::os::raw::c_char,
 	pub subdir: *const ::std::os::raw::c_char,
@@ -174,10 +259,11 @@ pub struct juicefs_mount_options {
 	pub cache_eviction: u8,
 	pub writeback: u8,
 	pub backup_skip_trash: u8,
+	pub block_cache: *const juicefs_block_cache_ops,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-	["Size of juicefs_mount_options"][::std::mem::size_of::<juicefs_mount_options>() - 192usize];
+	["Size of juicefs_mount_options"][::std::mem::size_of::<juicefs_mount_options>() - 200usize];
 	["Alignment of juicefs_mount_options"]
 		[::std::mem::align_of::<juicefs_mount_options>() - 8usize];
 	["Offset of field: juicefs_mount_options::cache_dir"]
@@ -252,6 +338,8 @@ const _: () = {
 		[::std::mem::offset_of!(juicefs_mount_options, writeback) - 186usize];
 	["Offset of field: juicefs_mount_options::backup_skip_trash"]
 		[::std::mem::offset_of!(juicefs_mount_options, backup_skip_trash) - 187usize];
+	["Offset of field: juicefs_mount_options::block_cache"]
+		[::std::mem::offset_of!(juicefs_mount_options, block_cache) - 192usize];
 };
 impl Default for juicefs_mount_options {
 	fn default() -> Self {
@@ -283,6 +371,9 @@ unsafe extern "C" {
 		options: *mut juicefs_mount_options,
 		err: *mut usize,
 	) -> usize;
+}
+unsafe extern "C" {
+	pub fn juicefs_cache_scope(h: usize) -> usize;
 }
 unsafe extern "C" {
 	pub fn juicefs_dispatch(
