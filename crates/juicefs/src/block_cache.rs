@@ -159,7 +159,7 @@ impl BlockCache for DiskBlockCache {
 			.tempfile_in(tmp)?;
 		file.write_all(data)?;
 		file.flush()?;
-		if let Err(e) = file.persist(path) {
+		if let Err(e) = file.persist_noclobber(path) {
 			if e.error.kind() == io::ErrorKind::AlreadyExists {
 				return Ok(());
 			}
