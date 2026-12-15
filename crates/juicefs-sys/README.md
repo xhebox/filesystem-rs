@@ -19,8 +19,10 @@ signature or protection against replacement of the entire release.
   linking requires an archive. Invalid checksums fail the build.
 
 Run `task test` to build the archive and run tests against the local sys crate.
-This requires Go/CGO and the platform build tools; Linux/Android builds use
-Docker. `task generate` regenerates the committed raw FFI
+On macOS and Windows this requires Go/CGO and the platform build tools. On Linux
+it uses Docker, which can also cross-compile arm64 archives with
+`task juicefs TARGET_OS=android` or `task juicefs TARGET_OS=macos`.
+`task generate` regenerates the committed raw FFI
 and additionally needs bindgen and libclang.
 
 Before calling any raw FFI function, call `start_runtime()` from an unconfined
