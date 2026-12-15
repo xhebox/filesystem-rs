@@ -65,6 +65,33 @@ typedef struct {
 } juicefs_statvfs;
 
 typedef struct {
+	const uint8_t *data;
+	size_t len;
+	void *handle;
+} juicefs_block;
+
+// Mount takes ownership of ctx, including on failure. Each successful get
+// transfers a separate handle which can outlive ctx.
+typedef struct {
+	void *ctx;
+	int (*get)(void *, const char *, const char *, uint64_t, int64_t, juicefs_block *);
+	int (*put)(void *, const char *, const char *, const uint8_t *, size_t);
+	int (*del)(void *, const char *, const char *);
+	void (*release)(void *);
+	void (*drop)(void *);
+} juicefs_block_cache_ops;
+
+static inline int cache_get(juicefs_block_cache_ops o, const char *s, const char *k, uint64_t off, int64_t limit, juicefs_block *b) {
+	return o.get(o.ctx, s, k, off, limit, b);
+}
+static inline void cache_put(juicefs_block_cache_ops o, const char *s, const char *k, const uint8_t *p, size_t n) {
+	o.put(o.ctx, s, k, p, n);
+}
+static inline void cache_del(juicefs_block_cache_ops o, const char *s, const char *k) { o.del(o.ctx, s, k); }
+static inline void cache_release(juicefs_block_cache_ops o, void *h) { o.release(h); }
+static inline void cache_drop(juicefs_block_cache_ops o) { o.drop(o.ctx); }
+
+typedef struct {
 	const char *cache_dir;
 	const char *subdir;
 	const char *restore_state;
@@ -105,6 +132,7 @@ typedef struct {
 	uint8_t cache_eviction;
 	uint8_t writeback;
 	uint8_t backup_skip_trash;
+	const juicefs_block_cache_ops *block_cache;
 } juicefs_mount_options;
 
 typedef void (*juicefs_task_fn)(void *arg);
@@ -116,6 +144,7 @@ static inline void juicefs_call_task(juicefs_task_fn fn, void *arg) {
 import "C"
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path"
@@ -143,8 +172,88 @@ type dispatchTask struct {
 	arg unsafe.Pointer
 }
 
+type cacheCallbacks struct {
+	// Background chunk jobs can outlive the session. Drain active callbacks
+	// before dropping ctx, then treat all subsequent requests as misses.
+	mu  sync.RWMutex
+	ops *C.juicefs_block_cache_ops
+}
+
+func (c *cacheCallbacks) close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	ops := c.ops
+	c.ops = nil
+	c.mu.Unlock()
+	if ops != nil {
+		C.cache_drop(*ops)
+	}
+}
+
+// Scope and key include a trailing NUL and are borrowed only during calls.
+func cacheString(s string) *C.char { return (*C.char)(unsafe.Pointer(unsafe.StringData(s))) }
+
+type cachedReader struct {
+	reader  *bytes.Reader
+	release func()
+}
+
+func (r *cachedReader) Read(p []byte) (int, error) {
+	if r.reader == nil {
+		return 0, os.ErrClosed
+	}
+	return r.reader.Read(p)
+}
+
+func (r *cachedReader) Close() error {
+	if r.reader != nil {
+		r.reader = nil
+		r.release()
+	}
+	return nil
+}
+
+func (c *cacheCallbacks) get(scope, key string, off, limit int64) *cachedReader {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.ops == nil {
+		return nil
+	}
+	ops := *c.ops
+	var b C.juicefs_block
+	if C.cache_get(ops, cacheString(scope), cacheString(key+"\x00"), C.uint64_t(off), C.int64_t(limit), &b) != 0 {
+		return nil
+	}
+	ops.ctx = nil
+	data := unsafe.Slice((*byte)(unsafe.Pointer(b.data)), int(b.len))
+	return &cachedReader{
+		reader:  bytes.NewReader(data),
+		release: func() { C.cache_release(ops, b.handle) },
+	}
+}
+
+func (c *cacheCallbacks) put(scope, key string, data []byte) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.ops != nil {
+		C.cache_put(*c.ops, cacheString(scope), cacheString(key+"\x00"), (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data)))
+	}
+}
+
+func (c *cacheCallbacks) delete(scope, key string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.ops != nil {
+		C.cache_del(*c.ops, cacheString(scope), cacheString(key+"\x00"))
+	}
+}
+
 // One mounted volume. The VFS tracks its own inodes and handles.
 type session struct {
+	stateDir    string
+	cache       *cacheCallbacks
 	v           *vfs.VFS
 	blob        object.ObjectStorage
 	registry    *prometheus.Registry
@@ -244,6 +353,10 @@ func juicefs_mount(payload *C.char, options *C.juicefs_mount_options, err *C.uin
 			backupMeta:        time.Duration(options.backup_meta_ns),
 			backupSkipTrash:   options.backup_skip_trash != 0,
 		}
+		if options.block_cache != nil {
+			ops := *options.block_cache
+			opts.cache = &cacheCallbacks{ops: &ops}
+		}
 		if options.restore_state != nil && options.restore_state_len > 0 {
 			raw := unsafe.Slice((*byte)(unsafe.Pointer(options.restore_state)), int(options.restore_state_len))
 			opts.restoreState = make([]byte, len(raw))
@@ -252,10 +365,19 @@ func juicefs_mount(payload *C.char, options *C.juicefs_mount_options, err *C.uin
 	}
 	v, blob, registry, mountErr := buildVFS(C.GoString(payload), opts)
 	if mountErr != nil {
+		opts.cache.close()
 		*err = newBytes([]byte(mountErr.Error()))
 		return 0
 	}
-	return C.uintptr_t(cgo.NewHandle(newSession(v, blob, registry)))
+	s := newSession(v, blob, registry)
+	s.cache = opts.cache
+	s.stateDir = opts.stateTempDir(v.Conf.Chunk.CacheDir)
+	return C.uintptr_t(cgo.NewHandle(s))
+}
+
+//export juicefs_cache_scope
+func juicefs_cache_scope(h C.uintptr_t) C.uintptr_t {
+	return newBytes([]byte(cacheScope(lookup(h).v.Conf.Format)))
 }
 
 // juicefs_dispatch schedules `fn(arg)` onto the session's bounded Go goroutine
@@ -325,6 +447,7 @@ func juicefs_unmount(h C.uintptr_t) {
 		if s.blob != nil {
 			object.Shutdown(s.blob)
 		}
+		s.cache.close()
 	}
 	cgo.Handle(h).Delete()
 }
@@ -749,11 +872,7 @@ func juicefs_save_state(h C.uintptr_t, out *C.uintptr_t, message *C.uintptr_t) (
 		*message = newBytes([]byte("cannot snapshot a juicefs volume with client writeback cache enabled"))
 		return 1
 	}
-	cacheDir := ""
-	if s.v.Conf != nil && s.v.Conf.Chunk != nil {
-		cacheDir = s.v.Conf.Chunk.CacheDir
-	}
-	tmpFile, err := createTempStateFile(cacheDir)
+	tmpFile, err := createTempStateFile(s.stateDir)
 	if err != nil {
 		*message = newBytes([]byte("create temporary state file: " + err.Error()))
 		return 1

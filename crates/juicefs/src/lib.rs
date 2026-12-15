@@ -44,6 +44,9 @@ use api::{
 use api::{IndexOptions, Search, SearchIndex};
 use asyncband::oneshot;
 
+mod block_cache;
+mod cache_ffi;
+pub use block_cache::{BlockCache, DiskBlockCache};
 use juicefs_sys as binding;
 pub use juicefs_sys::start_runtime;
 
@@ -83,6 +86,7 @@ pub struct Volume {
 	entry_ttl: Duration,
 	writeback: bool,
 	sqlite_meta: bool,
+	cache_scope: String,
 }
 
 fn normalize_meta_url(meta_url: &str) -> std::borrow::Cow<'_, str> {
@@ -129,8 +133,10 @@ pub enum CacheChecksum {
 }
 
 /// Options applied when mounting a JuiceFS volume.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone)]
 pub struct MountOptions<'a> {
+	/// Optional object cache. Overrides cache_dir and keeps JuiceFS's own cache in memory.
+	pub block_cache: Option<Arc<dyn BlockCache>>,
 	// --- View & mode ---
 	/// Directory within the volume to use as root. `None` mounts the whole
 	/// volume. A missing directory is created only on a writable mount.
@@ -202,9 +208,17 @@ pub struct MountOptions<'a> {
 	pub restore_state: Option<&'a [u8]>,
 }
 
+impl MountOptions<'_> {
+	pub fn block_cache(mut self, cache: Arc<dyn BlockCache>) -> Self {
+		self.block_cache = Some(cache);
+		self
+	}
+}
+
 impl Default for MountOptions<'_> {
 	fn default() -> Self {
 		Self {
+			block_cache: None,
 			subdir: None,
 			read_only: false,
 			hide_internal: false,
@@ -324,7 +338,9 @@ impl Volume {
 			_ => (std::ptr::null(), 0),
 		};
 		let duration_ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+		let ops = options.block_cache.map(cache_ffi::ops);
 		let mut options = binding::juicefs_mount_options {
+			block_cache: ops.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
 			cache_dir: cache.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
 			subdir: subdir.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
 			restore_state: restore_ptr,
@@ -372,7 +388,10 @@ impl Volume {
 			return Err(mount_error(error));
 		}
 
+		// SAFETY: the newly mounted session returns an owned ASCII bytes handle.
+		let scope = take_bytes(unsafe { binding::juicefs_cache_scope(handle) });
 		Ok(Volume {
+			cache_scope: String::from_utf8_lossy(&scope).into_owned(),
 			handle,
 			index: None,
 			attr_ttl,
@@ -380,6 +399,11 @@ impl Volume {
 			writeback,
 			sqlite_meta,
 		})
+	}
+
+	/// Stable namespace for this volume and object storage location.
+	pub fn cache_scope(&self) -> &str {
+		&self.cache_scope
 	}
 
 	/// Whether this volume uses client-side asynchronous writeback staging on

@@ -107,6 +107,7 @@ func formatVolume(payload, name, storage, bucket, accessKey, secretKey, sessionT
 }
 
 type mountOptions struct {
+	cache             *cacheCallbacks
 	cacheDir          string
 	subdir            string
 	readOnly          bool
@@ -164,7 +165,17 @@ type dumpedVfsHandles struct {
 // reload open handles.
 var vfsNewMu sync.Mutex
 
+func (opts mountOptions) stateTempDir(chunkDir string) string {
+	if opts.cache != nil {
+		return opts.cacheDir
+	}
+	return chunkDir
+}
+
 func createTempStateFile(preferredDir string) (*os.File, error) {
+	if preferredDir == "" || preferredDir == "memory" {
+		preferredDir = os.TempDir()
+	}
 	if preferredDir != "" {
 		if err := os.MkdirAll(preferredDir, 0o700); err == nil {
 			if f, err := os.CreateTemp(preferredDir, ".juicefs-state-*.json"); err == nil {
@@ -300,6 +311,10 @@ func buildVFS(payload string, opts mountOptions) (*vfs.VFS, object.ObjectStorage
 	}
 
 	cacheDir := opts.cacheDir
+	if opts.cache != nil {
+		cacheDir = "memory"
+		blob = &cachedObjectStorage{ObjectStorage: blob, cache: opts.cache, scope: cacheScope(*format) + "\x00"}
+	}
 	if cacheDir == "" {
 		cacheDir = filepath.Join(os.TempDir(), "juicefs", url.PathEscape(format.Name))
 	}
@@ -395,7 +410,7 @@ func buildVFS(payload string, opts mountOptions) (*vfs.VFS, object.ObjectStorage
 			object.Shutdown(blob)
 			return nil, nil, nil, fmt.Errorf("invalid juicefs vfs handle table: %w", err)
 		}
-		tmpFile, err := createTempStateFile(cacheDir)
+		tmpFile, err := createTempStateFile(opts.stateTempDir(cacheDir))
 		if err != nil {
 			_ = metaCli.Shutdown()
 			object.Shutdown(blob)
