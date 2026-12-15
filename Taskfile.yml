@@ -40,7 +40,7 @@ tasks:
     vars:
       TARGET_OS: '{{default OS .TARGET_OS}}'
     cmds:
-      # Linux and Android build in the container: Linux for musl's `cc`, Android for the NDK's.
+      # Linux hosts use Docker for native musl builds and Android/macOS cross builds.
       - cmd: docker build --build-arg TARGET_OS={{.TARGET_OS}} --target artifact --output 'type=local,dest={{.DIR}}' crates/juicefs-sys
         platforms: [linux]
       # macOS and Windows build on the host, with cgo's own C compiler.

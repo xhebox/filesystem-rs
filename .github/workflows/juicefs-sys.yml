@@ -23,9 +23,11 @@ jobs:
           - runner: ubuntu-26.04
             target: aarch64-linux-android
             asset: android-aarch64
-          - runner: macos-15
+            cross_os: android
+          - runner: ubuntu-26.04
             target: aarch64-apple-darwin
             asset: macos-aarch64
+            cross_os: macos
           - runner: windows-2025
             target: x86_64-pc-windows-msvc
             asset: windows-x86_64
@@ -64,19 +66,18 @@ jobs:
           $short = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($inc).ShortPath -replace '\\', '/'
           Add-Content -Path $env:GITHUB_ENV -Value "CGO_CFLAGS=-I$short"
       - uses: taiki-e/install-action@nextest
+        if: ${{ !matrix.cross_os }}
       - name: Build and test
-        if: matrix.target != 'aarch64-linux-android'
+        if: ${{ !matrix.cross_os }}
         run: task test -- --target ${{ matrix.target }}
-      - name: Build Android and check Rust bindings
-        if: matrix.target == 'aarch64-linux-android'
+      - name: Cross-compile JuiceFS and check Rust bindings
+        if: matrix.cross_os
         run: |
-          task juicefs TARGET_OS=android
+          task juicefs TARGET_OS=${{ matrix.cross_os }}
           cargo clippy --all-targets --locked --target ${{ matrix.target }}
       - name: Compress
         shell: bash
-        run: |
-          if [[ "$RUNNER_OS" == macOS ]]; then brew install zstd; fi
-          zstd -19 target/juicefs-sys/libjuicefs-${{ matrix.asset }}.a
+        run: zstd -19 target/juicefs-sys/libjuicefs-${{ matrix.asset }}.a
       - uses: actions/upload-artifact@v7
         with:
           name: sys-${{ matrix.target }}
