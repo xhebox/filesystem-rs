@@ -19,5 +19,9 @@ log = { workspace = true }
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 rustix = { workspace = true }
 
+[[bench]]
+name = "io_bench"
+harness = false
+
 [lints]
 workspace = true

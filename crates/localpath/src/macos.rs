@@ -21,9 +21,8 @@
 //! access) re-derive the handle from its `(parent, name)` locator and verify
 //! `(st_dev, st_ino)` against the pinned identity handle — see `reopen`.
 //!
-//! Caching posture: every returned timeout is zero and every open reply
-//! carries `DIRECT_IO` — the guest kernel may cache nothing, so host-side
-//! changes are always immediately visible and no notify path is needed.
+//! Metadata timeouts are zero. By default, opens also bypass the guest page
+//! cache so host changes are visible without an invalidation channel.
 //!
 //! Threading: the back-end lives on the thread that drives it and never
 //! leaves it, so the state is a `RefCell`, not a lock. Requests interleave
