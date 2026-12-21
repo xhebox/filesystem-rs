@@ -42,6 +42,7 @@ typedef struct {
 typedef struct {
 	uint64_t ino;
 	juicefs_attr attr;
+	uint8_t direct_io;
 } juicefs_entry;
 
 typedef struct {
@@ -523,14 +524,60 @@ func boolByte(b bool) C.uint8_t {
 
 // entry is a name's inode plus its attributes.
 func entry(e *meta.Entry) C.juicefs_entry {
-	return C.juicefs_entry{ino: C.uint64_t(e.Inode), attr: attr(e.Attr)}
+	return C.juicefs_entry{
+		ino:       C.uint64_t(e.Inode),
+		attr:      attr(e.Attr),
+		direct_io: boolByte(vfs.IsSpecialNode(e.Inode)),
+	}
 }
 
 // entryReply is the reply every operation that resolves a name gives: the VFS's
 // entry as it is.
-func entryReply(e *meta.Entry, out *C.juicefs_entry) C.int {
+func entryReply(s *session, e *meta.Entry, out *C.juicefs_entry) C.int {
+	s.v.UpdateLength(e.Inode, e.Attr)
 	*out = entry(e)
 	return 0
+}
+
+const (
+	fuseFattrKillSuidGid = 1 << 11
+)
+
+func clearSuidGidMode(mode uint16) uint16 {
+	next := mode &^ 0o4000
+	if next&0o010 != 0 {
+		next &^= 0o2000
+	}
+	return next
+}
+
+func killSuidGid(s *session, c vfs.LogContext, ino meta.Ino) {
+	e, err := s.v.GetAttr(c, ino, 0)
+	if err != 0 || e == nil || e.Attr == nil {
+		return
+	}
+	cur := e.Attr.Mode & 0o7777
+	next := clearSuidGidMode(cur)
+	if next == cur {
+		return
+	}
+	// Use root context and call Meta.SetAttr directly so non-owner writers can
+	// drop suid/sgid bits on every platform (including Windows, where opSetAttr
+	// returns ENOSYS).
+	rootCtx := vfs.NewLogContext(meta.Background())
+	_ = s.v.Meta.SetAttr(rootCtx, ino, meta.SetAttrMode, 0, &meta.Attr{Mode: next})
+}
+
+// refreshMode refreshes `e.Attr.Mode` after killSuidGid so replies report the
+// cleared bits.
+func refreshMode(s *session, ino meta.Ino, e *meta.Entry) {
+	if e == nil || e.Attr == nil {
+		return
+	}
+	rootCtx := vfs.NewLogContext(meta.Background())
+	if fresh, err := s.v.GetAttr(rootCtx, ino, 0); err == 0 && fresh != nil && fresh.Attr != nil {
+		e.Attr.Mode = fresh.Attr.Mode
+	}
 }
 
 //export juicefs_lookup
@@ -545,13 +592,13 @@ func juicefs_lookup(h C.uintptr_t, ctx *C.juicefs_ctx, parent C.uint64_t, name *
 			if err := s.v.Meta.Lookup(c, ino, n, &e.Inode, e.Attr, true); err != 0 {
 				return C.int(err)
 			}
-			return entryReply(&e, out)
+			return entryReply(s, &e, out)
 		}
 		e, err := s.v.Lookup(c, ino, n)
 		if err != 0 {
 			return C.int(err)
 		}
-		return entryReply(e, out)
+		return entryReply(s, e, out)
 	})
 }
 
@@ -562,6 +609,7 @@ func juicefs_getattr(h C.uintptr_t, ctx *C.juicefs_ctx, ino C.uint64_t, opened C
 		if err != 0 {
 			return C.int(err)
 		}
+		s.v.UpdateLength(meta.Ino(ino), e.Attr)
 		*out = attr(e.Attr)
 		return 0
 	})
@@ -574,12 +622,20 @@ func juicefs_setattr(h C.uintptr_t, ctx *C.juicefs_ctx, ino C.uint64_t, valid C.
 	mode, uid, gid C.uint32_t, atime, mtime C.int64_t, atimensec, mtimensec C.uint32_t,
 	size C.uint64_t, out *C.juicefs_attr) C.int {
 	return guard(h, func(s *session) C.int {
-		e, err := opSetAttr(s.v, s.context(ctx), meta.Ino(ino), int(valid), uint64(fh),
+		c := s.context(ctx)
+		inode := meta.Ino(ino)
+		killPriv := (valid&meta.SetAttrSize != 0) && (valid&fuseFattrKillSuidGid != 0)
+		e, err := opSetAttr(s.v, c, inode, int(valid&^fuseFattrKillSuidGid), uint64(fh),
 			uint32(mode), uint32(uid), uint32(gid),
 			int64(atime), int64(mtime), uint32(atimensec), uint32(mtimensec), uint64(size))
 		if err != 0 {
 			return C.int(err)
 		}
+		if killPriv {
+			killSuidGid(s, c, inode)
+			refreshMode(s, inode, e)
+		}
+		s.v.UpdateLength(inode, e.Attr)
 		*out = attr(e.Attr)
 		return 0
 	})
@@ -592,7 +648,7 @@ func juicefs_symlink(h C.uintptr_t, ctx *C.juicefs_ctx, target *C.char, parent C
 		if err != 0 {
 			return C.int(err)
 		}
-		return entryReply(e, out)
+		return entryReply(s, e, out)
 	})
 }
 
@@ -603,7 +659,7 @@ func juicefs_mknod(h C.uintptr_t, ctx *C.juicefs_ctx, parent C.uint64_t, name *C
 		if err != 0 {
 			return C.int(err)
 		}
-		return entryReply(e, out)
+		return entryReply(s, e, out)
 	})
 }
 
@@ -614,7 +670,7 @@ func juicefs_mkdir(h C.uintptr_t, ctx *C.juicefs_ctx, parent C.uint64_t, name *C
 		if err != 0 {
 			return C.int(err)
 		}
-		return entryReply(e, out)
+		return entryReply(s, e, out)
 	})
 }
 
@@ -648,7 +704,7 @@ func juicefs_link(h C.uintptr_t, ctx *C.juicefs_ctx, ino C.uint64_t, parent C.ui
 		if err != 0 {
 			return C.int(err)
 		}
-		return entryReply(e, out)
+		return entryReply(s, e, out)
 	})
 }
 
@@ -656,11 +712,17 @@ func juicefs_link(h C.uintptr_t, ctx *C.juicefs_ctx, ino C.uint64_t, parent C.ui
 // attributes that say whether the file's pages may stay cached.
 //
 //export juicefs_open
-func juicefs_open(h C.uintptr_t, ctx *C.juicefs_ctx, ino C.uint64_t, flags C.uint32_t, out *C.juicefs_entry, fh *C.uint64_t) C.int {
+func juicefs_open(h C.uintptr_t, ctx *C.juicefs_ctx, ino C.uint64_t, flags C.uint32_t, killSuidgid C.int, out *C.juicefs_entry, fh *C.uint64_t) C.int {
 	return guard(h, func(s *session) C.int {
-		e, handle, err := s.v.Open(s.context(ctx), meta.Ino(ino), uint32(flags))
+		c := s.context(ctx)
+		inode := meta.Ino(ino)
+		e, handle, err := s.v.Open(c, inode, uint32(flags))
 		if err != 0 {
 			return C.int(err)
+		}
+		if killSuidgid != 0 {
+			killSuidGid(s, c, inode)
+			refreshMode(s, inode, e)
 		}
 		*fh = C.uint64_t(handle)
 		*out = entry(e)
@@ -670,15 +732,20 @@ func juicefs_open(h C.uintptr_t, ctx *C.juicefs_ctx, ino C.uint64_t, flags C.uin
 
 //export juicefs_create
 func juicefs_create(h C.uintptr_t, ctx *C.juicefs_ctx, parent C.uint64_t, name *C.char,
-	mode, umask, flags C.uint32_t, out *C.juicefs_entry, fh *C.uint64_t) C.int {
+	mode, umask, flags C.uint32_t, killSuidgid C.int, out *C.juicefs_entry, fh *C.uint64_t) C.int {
 	return guard(h, func(s *session) C.int {
-		e, handle, err := s.v.Create(s.context(ctx), meta.Ino(parent), C.GoString(name),
+		c := s.context(ctx)
+		e, handle, err := s.v.Create(c, meta.Ino(parent), C.GoString(name),
 			uint16(mode), uint16(umask), uint32(flags))
 		if err != 0 {
 			return C.int(err)
 		}
+		if killSuidgid != 0 && e != nil {
+			killSuidGid(s, c, e.Inode)
+			refreshMode(s, e.Inode, e)
+		}
 		*fh = C.uint64_t(handle)
-		return entryReply(e, out)
+		return entryReply(s, e, out)
 	})
 }
 
@@ -702,11 +769,18 @@ func juicefs_read(h C.uintptr_t, ctx *C.juicefs_ctx, ino, fh C.uint64_t, off C.u
 //
 //export juicefs_write
 func juicefs_write(h C.uintptr_t, ctx *C.juicefs_ctx, ino, fh C.uint64_t, off C.uint64_t,
-	buf *C.char, size C.size_t) C.int {
+	buf *C.char, size C.size_t, killSuidgid C.int) C.int {
 	return guard(h, func(s *session) C.int {
+		c := s.context(ctx)
 		data := make([]byte, int(size))
 		copy(data, unsafe.Slice((*byte)(unsafe.Pointer(buf)), int(size)))
-		return C.int(s.v.Write(s.context(ctx), meta.Ino(ino), data, uint64(off), uint64(fh)))
+		if err := s.v.Write(c, meta.Ino(ino), data, uint64(off), uint64(fh)); err != 0 {
+			return C.int(err)
+		}
+		if killSuidgid != 0 {
+			killSuidGid(s, c, meta.Ino(ino))
+		}
+		return 0
 	})
 }
 

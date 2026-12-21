@@ -14,7 +14,11 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::task::{Context, Poll, Waker};
 
-use api::{DiffKind, Volume, diff_trees};
+use api::{
+	Context as FuseContext, CreateArgs, DiffKind, Extent, FUSE_HANDLE_KILLPRIV_V2,
+	FUSE_OPEN_KILL_SUIDGID, FUSE_PARALLEL_DIROPS, FUSE_WRITE_KILL_SUIDGID, Fuse, Memory,
+	MemoryRange, Volume, ZeroCopyReader, diff_trees,
+};
 use boxfs_juicefs::MountOptions;
 
 /// Polls a future while the volume's worker threads perform I/O.
@@ -78,7 +82,7 @@ fn walk_read_range_and_diff() {
 		&root.join("link"),
 	));
 
-	let entries = run(Volume::walk(&volume, root));
+	let entries = run(api::walk(&volume, root));
 	let paths: Vec<PathBuf> = entries.iter().map(|entry| entry.path.clone()).collect();
 	assert_eq!(
 		paths,
@@ -720,6 +724,337 @@ fn open_write_streams_chunks_and_truncates() {
 		drop(w3);
 		Ok::<_, std::io::Error>(())
 	});
+
+	drop(vol);
+	drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn fuse_open_flags_and_unflushed_size() {
+	use std::time::Duration;
+
+	let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+		.join("../../target/test-tmp")
+		.join(format!(
+			"boxfs-juicefs-fuse-flags-test-{}",
+			std::process::id()
+		));
+	drop(fs::remove_dir_all(&dir));
+	let chunks = dir.join("chunks");
+	fs::create_dir_all(&chunks).unwrap();
+	let meta = format!("sqlite3://{}", dir.join("meta.db").display());
+	boxfs_juicefs::Volume::format(
+		&meta,
+		&boxfs_juicefs::Format {
+			name: "fuse-flags".into(),
+			storage: "file".into(),
+			bucket: chunks.display().to_string(),
+			..Default::default()
+		},
+	)
+	.unwrap();
+
+	let cache = dir.join("cache");
+	let mount = |open_cache| {
+		boxfs_juicefs::Volume::mount(
+			&meta,
+			MountOptions {
+				cache_dir: Some(&cache),
+				hide_internal: false,
+				open_cache,
+				..Default::default()
+			},
+		)
+		.unwrap()
+	};
+	let fuse_ctx = FuseContext::default();
+
+	// A freshly created regular file asks for neither direct I/O nor keep-cache.
+	let first = mount(Duration::from_secs(60));
+	let (created, created_fh, created_flags) = run(Fuse::create(
+		&first,
+		&fuse_ctx,
+		1,
+		c"flags.txt",
+		CreateArgs {
+			flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+			mode: 0o644,
+			umask: 0,
+			fuse_flags: 0,
+		},
+	));
+	assert_eq!(created_flags, 0);
+	assert_eq!(created.attr.size, 0);
+	drop((created_fh, first));
+
+	// A fresh session has no open-cache record for the file, so the first open
+	// still reports neither direct I/O nor keep-cache.
+	let vol = mount(Duration::from_secs(60));
+	let entry = run(Fuse::lookup(&vol, &fuse_ctx, 1, c"flags.txt"));
+	let (fh, flags) = run(Fuse::open(
+		&vol,
+		&fuse_ctx,
+		entry.inode,
+		libc::O_RDONLY as u32,
+		0,
+	));
+	assert_eq!(flags, 0);
+	run(Fuse::release(&vol, &fuse_ctx, entry.inode, 0, fh));
+
+	// Closing and reopening within the open cache window asks to keep the
+	// kernel's cached pages.
+	let (fh, flags) = run(Fuse::open(
+		&vol,
+		&fuse_ctx,
+		entry.inode,
+		libc::O_RDONLY as u32,
+		0,
+	));
+	assert_eq!(flags, 1 << 1);
+	run(Fuse::release(&vol, &fuse_ctx, entry.inode, 0, fh));
+
+	// Internal control files always bypass the guest page cache.
+	let stats = run(Fuse::lookup(&vol, &fuse_ctx, 1, c".stats"));
+	let (fh, flags) = run(Fuse::open(
+		&vol,
+		&fuse_ctx,
+		stats.inode,
+		libc::O_RDONLY as u32,
+		0,
+	));
+	assert_eq!(flags, 1 << 0);
+	run(Fuse::release(&vol, &fuse_ctx, stats.inode, 0, fh));
+
+	// Unflushed writes are already visible as the file's length.
+	let payload = b"unflushed-data";
+	let (dirty, dirty_fh, dirty_flags) = run(Fuse::create(
+		&vol,
+		&fuse_ctx,
+		1,
+		c"dirty.txt",
+		CreateArgs {
+			flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+			mode: 0o644,
+			umask: 0,
+			fuse_flags: 0,
+		},
+	));
+	assert_eq!(dirty_flags, 0);
+	let ctx = boxfs_juicefs::Ctx::default();
+	run(vol.write(ctx, dirty.inode, dirty_fh, 0, payload.to_vec()));
+	let (attr, _) = run(Fuse::getattr(&vol, &fuse_ctx, dirty.inode, Some(dirty_fh)));
+	assert_eq!(attr.size, payload.len() as u64);
+	let dirty_entry = run(Fuse::lookup(&vol, &fuse_ctx, 1, c"dirty.txt"));
+	assert_eq!(dirty_entry.attr.size, payload.len() as u64);
+	run(Fuse::release(&vol, &fuse_ctx, dirty.inode, 0, dirty_fh));
+
+	drop(vol);
+	drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn fuse_handle_killpriv_v2() {
+	use std::io;
+	use std::sync::{Arc, Mutex};
+	use std::time::Duration;
+
+	struct TestMem(Mutex<Vec<u8>>);
+
+	unsafe impl Memory for TestMem {
+		fn resolve(&self, offset: usize, len: usize) -> io::Result<MemoryRange> {
+			let mut guard = self.0.lock().unwrap();
+			if offset.checked_add(len).is_none_or(|end| end > guard.len()) {
+				return Err(io::Error::new(io::ErrorKind::InvalidInput, "out of bounds"));
+			}
+			Ok(MemoryRange {
+				ptr: unsafe { guard.as_mut_ptr().add(offset) },
+				len,
+			})
+		}
+	}
+
+	struct TestBuf {
+		mem: Arc<TestMem>,
+	}
+
+	impl TestBuf {
+		fn new(data: Vec<u8>) -> Self {
+			Self {
+				mem: Arc::new(TestMem(Mutex::new(data))),
+			}
+		}
+	}
+
+	impl ZeroCopyReader for TestBuf {
+		fn memory(&self) -> Arc<dyn Memory> {
+			self.mem.clone()
+		}
+
+		fn extents(&self, count: usize) -> Vec<Extent> {
+			let len = self.mem.0.lock().unwrap().len().min(count);
+			vec![Extent { offset: 0, len }]
+		}
+	}
+
+	let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+		.join("../../target/test-tmp")
+		.join(format!(
+			"boxfs-juicefs-fuse-killpriv-test-{}",
+			std::process::id()
+		));
+	drop(fs::remove_dir_all(&dir));
+	let chunks = dir.join("chunks");
+	fs::create_dir_all(&chunks).unwrap();
+	let meta = format!("sqlite3://{}", dir.join("meta.db").display());
+	boxfs_juicefs::Volume::format(
+		&meta,
+		&boxfs_juicefs::Format {
+			name: "fuse-killpriv".into(),
+			storage: "file".into(),
+			bucket: chunks.display().to_string(),
+			..Default::default()
+		},
+	)
+	.unwrap();
+
+	let cache = dir.join("cache");
+	let vol = boxfs_juicefs::Volume::mount(
+		&meta,
+		MountOptions {
+			cache_dir: Some(&cache),
+			hide_internal: false,
+			open_cache: Duration::ZERO,
+			..Default::default()
+		},
+	)
+	.unwrap();
+	let fuse_ctx = FuseContext::default();
+
+	let caps = run(Fuse::init(&vol, u32::MAX));
+	assert_ne!(caps & FUSE_HANDLE_KILLPRIV_V2, 0);
+	assert_ne!(caps & FUSE_PARALLEL_DIROPS, 0);
+
+	let create = |name: &std::ffi::CStr, mode: u32| -> (u64, u64) {
+		let (entry, fh, _) = run(Fuse::create(
+			&vol,
+			&fuse_ctx,
+			1,
+			name,
+			CreateArgs {
+				flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+				mode,
+				umask: 0,
+				fuse_flags: 0,
+			},
+		));
+		(entry.inode, fh)
+	};
+	let mode = |ino: u64| -> u32 {
+		let (attr, _) = run(Fuse::getattr(&vol, &fuse_ctx, ino, None));
+		attr.mode & 0o7777
+	};
+	let write = |ino: u64, fh: u64, write_flags: u32, data: &[u8]| -> usize {
+		let mut input = TestBuf::new(data.to_vec());
+		run(Fuse::write(
+			&vol,
+			&fuse_ctx,
+			ino,
+			fh,
+			&mut input,
+			data.len() as u32,
+			0,
+			write_flags,
+		))
+	};
+
+	// Writing with FUSE_WRITE_KILL_SUIDGID clears suid/sgid when group execute
+	// is set.
+	let (ino, fh) = create(c"write-kill", 0o6755);
+	assert_eq!(mode(ino), 0o6755);
+	assert_eq!(write(ino, fh, FUSE_WRITE_KILL_SUIDGID, b"x"), 1);
+	assert_eq!(mode(ino), 0o0755);
+	run(Fuse::release(&vol, &fuse_ctx, ino, 0, fh));
+
+	// Without group execute the kill leaves setgid intact.
+	let (ino, fh) = create(c"write-kill-nonexec", 0o2644);
+	assert_eq!(write(ino, fh, FUSE_WRITE_KILL_SUIDGID, b"x"), 1);
+	assert_eq!(mode(ino), 0o2644);
+	run(Fuse::release(&vol, &fuse_ctx, ino, 0, fh));
+
+	// A write without the kill flag keeps suid/sgid.
+	let (ino, fh) = create(c"write-no-kill", 0o6755);
+	assert_eq!(write(ino, fh, 0, b"x"), 1);
+	assert_eq!(mode(ino), 0o6755);
+	run(Fuse::release(&vol, &fuse_ctx, ino, 0, fh));
+
+	// Truncating with FATTR_KILL_SUIDGID clears suid/sgid (Unix only; Windows
+	// `opSetAttr` returns ENOSYS).
+	#[cfg(unix)]
+	{
+		const FATTR_SIZE: u32 = 1 << 3;
+		let (ino, fh) = create(c"trunc-kill", 0o6755);
+		assert_eq!(write(ino, fh, 0, b"abcd"), 4);
+		assert_eq!(mode(ino), 0o6755);
+		run(Fuse::release(&vol, &fuse_ctx, ino, 0, fh));
+		let (updated, _) = run(Fuse::setattr(
+			&vol,
+			&fuse_ctx,
+			ino,
+			api::Attr {
+				size: 0,
+				..Default::default()
+			},
+			None,
+			FATTR_SIZE | api::FATTR_KILL_SUIDGID,
+		));
+		assert_eq!(updated.mode & 0o7777, 0o0755);
+		assert_eq!(updated.size, 0);
+		assert_eq!(mode(ino), 0o0755);
+	}
+
+	// open(O_TRUNC) with FUSE_OPEN_KILL_SUIDGID clears suid/sgid.
+	let (ino, fh) = create(c"open-trunc-kill", 0o6755);
+	run(Fuse::release(&vol, &fuse_ctx, ino, 0, fh));
+	let (open_fh, _) = run(Fuse::open(
+		&vol,
+		&fuse_ctx,
+		ino,
+		(libc::O_RDWR | libc::O_TRUNC) as u32,
+		FUSE_OPEN_KILL_SUIDGID,
+	));
+	assert_eq!(mode(ino), 0o0755);
+	run(Fuse::release(&vol, &fuse_ctx, ino, 0, open_fh));
+
+	// open(O_TRUNC) without the kill flag keeps suid/sgid.
+	let (ino, fh) = create(c"open-trunc-no-kill", 0o6755);
+	run(Fuse::release(&vol, &fuse_ctx, ino, 0, fh));
+	let (open_fh, _) = run(Fuse::open(
+		&vol,
+		&fuse_ctx,
+		ino,
+		(libc::O_RDWR | libc::O_TRUNC) as u32,
+		0,
+	));
+	assert_eq!(mode(ino), 0o6755);
+	run(Fuse::release(&vol, &fuse_ctx, ino, 0, open_fh));
+
+	// create with O_TRUNC and FUSE_OPEN_KILL_SUIDGID clears suid/sgid in the
+	// returned entry too.
+	let (entry, create_fh, _) = run(Fuse::create(
+		&vol,
+		&fuse_ctx,
+		1,
+		c"create-trunc-kill",
+		CreateArgs {
+			flags: (libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC) as u32,
+			mode: 0o6755,
+			umask: 0,
+			fuse_flags: FUSE_OPEN_KILL_SUIDGID,
+		},
+	));
+	assert_eq!(entry.attr.mode & 0o7777, 0o0755);
+	assert_eq!(mode(entry.inode), 0o0755);
+	run(Fuse::release(&vol, &fuse_ctx, entry.inode, 0, create_fh));
 
 	drop(vol);
 	drop(fs::remove_dir_all(&dir));

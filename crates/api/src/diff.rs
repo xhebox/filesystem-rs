@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::fuse::Attr;
-use crate::volume::{SubVolume, Volume, WalkEntry};
+use crate::volume::{SubVolume, Volume, WalkEntry, walk};
 
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
@@ -77,8 +77,8 @@ where
 		(true, true) => {}
 	}
 
-	let base_entries = base.walk(scope).await?;
-	let target_entries = target.walk(scope).await?;
+	let base_entries = walk(base, scope).await?;
+	let target_entries = walk(target, scope).await?;
 	let mut base_map = entry_map(base_entries);
 	let target_map = entry_map(target_entries);
 	let mut diff = Vec::new();
@@ -116,8 +116,7 @@ fn entry_map(entries: Vec<WalkEntry>) -> BTreeMap<PathBuf, Attr> {
 }
 
 async fn walk_added<T: Volume + ?Sized>(target: &T, scope: &Path) -> io::Result<Vec<DiffEntry>> {
-	Ok(target
-		.walk(scope)
+	Ok(walk(target, scope)
 		.await?
 		.into_iter()
 		.map(|entry| DiffEntry {
@@ -128,8 +127,7 @@ async fn walk_added<T: Volume + ?Sized>(target: &T, scope: &Path) -> io::Result<
 }
 
 async fn walk_removed<B: Volume + ?Sized>(base: &B, scope: &Path) -> io::Result<Vec<DiffEntry>> {
-	Ok(base
-		.walk(scope)
+	Ok(walk(base, scope)
 		.await?
 		.into_iter()
 		.map(|entry| DiffEntry {

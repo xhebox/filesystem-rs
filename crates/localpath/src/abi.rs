@@ -17,6 +17,14 @@ pub(crate) const FATTR_CTIME: u32 = 1 << 10;
 /// `fuse_open_out.open_flags`: direct I/O bypasses the guest's page cache.
 pub(crate) const FOPEN_DIRECT_IO: u32 = 1 << 0;
 
+/// File-system capability bits and privilege-clearing helpers shared with `api`.
+pub(crate) use api::FUSE_PARALLEL_DIROPS;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) use api::{
+	FATTR_KILL_SUIDGID, FUSE_HANDLE_KILLPRIV_V2, FUSE_OPEN_KILL_SUIDGID, FUSE_WRITE_KILL_SUIDGID,
+	clear_suid_sgid,
+};
+
 /// `fuse_init_in` / `fuse_init_out` capability bits.
 pub(crate) const FUSE_ASYNC_READ: u32 = 1 << 0;
 pub(crate) const FUSE_BIG_WRITES: u32 = 1 << 5;

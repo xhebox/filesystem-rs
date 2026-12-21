@@ -111,7 +111,7 @@ fn file_handles_read_write_and_enforce_read_only() {
 		.with(|state| state.lookup(&context, ROOT_ID, c"file"))
 		.unwrap();
 	let handle = fs
-		.with(|state| state.open(&context, entry.inode, libc::O_RDWR as u32))
+		.with(|state| state.open(&context, entry.inode, libc::O_RDWR as u32, 0))
 		.unwrap();
 	let written = completion::block_on(async {
 		let state = fs.state.borrow();
@@ -138,7 +138,7 @@ fn file_handles_read_write_and_enforce_read_only() {
 		.unwrap();
 	assert_eq!(
 		read_only
-			.with(|state| state.open(&context, entry.inode, libc::O_RDWR as u32))
+			.with(|state| state.open(&context, entry.inode, libc::O_RDWR as u32, 0))
 			.unwrap_err()
 			.raw_os_error(),
 		Some(libc::EROFS)
@@ -155,7 +155,7 @@ fn flush_on_a_closed_handle_is_an_error() {
 		.with(|state| state.lookup(&context, ROOT_ID, c"file"))
 		.unwrap();
 	let handle = fs
-		.with(|state| state.open(&context, entry.inode, libc::O_RDWR as u32))
+		.with(|state| state.open(&context, entry.inode, libc::O_RDWR as u32, 0))
 		.unwrap();
 	// The handle is gone and its descriptor with it: a FLUSH that still
 	// reports success is the no-op this replaces.
@@ -179,7 +179,7 @@ fn flush_leaves_the_handle_usable() {
 		.with(|state| state.lookup(&context, ROOT_ID, c"file"))
 		.unwrap();
 	let handle = fs
-		.with(|state| state.open(&context, entry.inode, libc::O_RDWR as u32))
+		.with(|state| state.open(&context, entry.inode, libc::O_RDWR as u32, 0))
 		.unwrap();
 	completion::block_on(async {
 		let state = fs.state.borrow();
@@ -263,6 +263,7 @@ fn creates_files_with_the_guest_umask() {
 				libc::O_WRONLY as u32 | libc::O_CREAT as u32,
 				0o666,
 				0o022,
+				0,
 			)
 		})
 		.unwrap();
@@ -303,6 +304,7 @@ fn mutates_the_namespace_without_reconstructing_paths() {
 				libc::O_WRONLY as u32,
 				0o666,
 				0o022,
+				0,
 			)
 		})
 		.unwrap();
@@ -513,7 +515,7 @@ fn vectored_io_crosses_iov_limit_and_stops_at_eof() {
 	let fs = filesystem(root, false);
 	let ctx = Context::default();
 	let ino = run(fs.lookup(&ctx, ROOT_ID, c"file")).unwrap().inode;
-	let (fh, _) = run(fs.open(&ctx, ino, libc::O_RDWR as u32)).unwrap();
+	let (fh, _) = run(fs.open(&ctx, ino, libc::O_RDWR as u32, 0)).unwrap();
 	let mut guest = Guest::new(
 		2052,
 		(0..1026)
@@ -528,7 +530,7 @@ fn vectored_io_crosses_iov_limit_and_stops_at_eof() {
 		guest.bytes()[2 * i] = *b;
 	}
 	assert_eq!(
-		run(Fuse::write(&fs, &ctx, ino, fh, &mut guest, 1025, 1)).unwrap(),
+		run(Fuse::write(&fs, &ctx, ino, fh, &mut guest, 1025, 1, 0)).unwrap(),
 		1025
 	);
 	assert_eq!(&fs::read(path.join("file")).unwrap()[1..], data);
@@ -551,7 +553,7 @@ fn invalid_adjacent_extent_preserves_valid_prefix() {
 	let fs = filesystem(root, false);
 	let ctx = Context::default();
 	let ino = run(fs.lookup(&ctx, ROOT_ID, c"file")).unwrap().inode;
-	let (fh, _) = run(fs.open(&ctx, ino, libc::O_RDWR as u32)).unwrap();
+	let (fh, _) = run(fs.open(&ctx, ino, libc::O_RDWR as u32, 0)).unwrap();
 	let mut guest = Guest::new(
 		2,
 		vec![
@@ -566,7 +568,7 @@ fn invalid_adjacent_extent_preserves_valid_prefix() {
 	);
 	guest.extents.insert(0, Extent::default());
 	assert_eq!(
-		run(Fuse::write(&fs, &ctx, ino, fh, &mut guest, 5, 2)).unwrap(),
+		run(Fuse::write(&fs, &ctx, ino, fh, &mut guest, 5, 2, 0)).unwrap(),
 		2
 	);
 	assert_eq!(fs::read(path.join("file")).unwrap(), b"abab");
@@ -583,7 +585,7 @@ fn a_read_past_the_end_of_a_file_is_a_short_count() {
 	let entry = completion::block_on(fs.lookup(&context, ROOT_ID, c"file"))
 		.unwrap()
 		.unwrap();
-	let handle = completion::block_on(fs.open(&context, entry.inode, libc::O_RDONLY as u32))
+	let handle = completion::block_on(fs.open(&context, entry.inode, libc::O_RDONLY as u32, 0))
 		.unwrap()
 		.unwrap()
 		.0;
@@ -694,7 +696,7 @@ fn volume_walk_is_sorted_relative_and_does_not_follow_symlinks() {
 	symlink("sub", path.join("link")).unwrap();
 	let fs = filesystem(root, false);
 
-	let entries = run(Volume::walk(&fs, Path::new("/"))).unwrap();
+	let entries = run(api::walk(&fs, Path::new("/"))).unwrap();
 	let paths: Vec<PathBuf> = entries.iter().map(|entry| entry.path.clone()).collect();
 	assert_eq!(
 		paths,
@@ -717,29 +719,29 @@ fn volume_walk_is_sorted_relative_and_does_not_follow_symlinks() {
 		.unwrap();
 	assert_eq!(nested.attr.size, 6);
 
-	let scoped = run(Volume::walk(&fs, Path::new("sub"))).unwrap();
+	let scoped = run(api::walk(&fs, Path::new("sub"))).unwrap();
 	assert_eq!(scoped.len(), 1);
 	assert_eq!(scoped[0].path, PathBuf::from("nested"));
 
 	assert_eq!(
-		run(Volume::walk(&fs, Path::new("/missing")))
+		run(api::walk(&fs, Path::new("/missing")))
 			.unwrap_err()
 			.raw_os_error(),
 		Some(libc::ENOENT)
 	);
 	assert_eq!(
-		run(Volume::walk(&fs, Path::new("/readme")))
+		run(api::walk(&fs, Path::new("/readme")))
 			.unwrap_err()
 			.raw_os_error(),
 		Some(libc::ENOTDIR)
 	);
 	assert_eq!(
-		run(Volume::walk(&fs, Path::new("/link")))
+		run(api::walk(&fs, Path::new("/link")))
 			.unwrap_err()
 			.raw_os_error(),
 		Some(libc::ENOTDIR)
 	);
-	let again = run(Volume::walk(&fs, Path::new("/"))).unwrap();
+	let again = run(api::walk(&fs, Path::new("/"))).unwrap();
 	assert_eq!(
 		again
 			.iter()
@@ -976,16 +978,19 @@ fn volume_path_operations_and_confinement() {
 		b"moved.txt"
 	);
 
-	let mut names: Vec<Vec<u8>> = completion::block_on(fs.list(Path::new("a/b")))
+	let names: Vec<PathBuf> = completion::block_on(fs.list(Path::new("a/b")))
 		.unwrap()
 		.unwrap()
 		.into_iter()
-		.map(|entry| entry.name)
+		.map(|entry| entry.path)
 		.collect();
-	names.sort();
 	assert_eq!(
 		names,
-		vec![b"c".to_vec(), b"link.txt".to_vec(), b"moved.txt".to_vec()]
+		vec![
+			PathBuf::from("c"),
+			PathBuf::from("link.txt"),
+			PathBuf::from("moved.txt"),
+		]
 	);
 
 	completion::block_on(fs.remove_file(Path::new("a/b/link.txt")))
@@ -1004,7 +1009,8 @@ fn volume_path_operations_and_confinement() {
 
 #[test]
 fn path_xattrs_search_and_external_changes() {
-	use api::{IndexOptions, Search, SearchQuery, XATTR_SIG_NAME, decode_sig_xattr};
+	use api::sig::{XATTR_SIG_NAME, decode_sig_xattr};
+	use api::{IndexOptions, SearchQuery, search_volume};
 	let (_scratch, host, root) = root();
 	let fs = filesystem(root, false).with_index(IndexOptions::default());
 	run(async {
@@ -1025,20 +1031,28 @@ fn path_xattrs_search_and_external_changes() {
 		let raw = Volume::getxattr(&fs, path, XATTR_SIG_NAME).await.unwrap();
 		assert!(decode_sig_xattr(&attr, &raw).is_some());
 		fs.search_index().unwrap().clear();
-		let matches = fs
-			.search(Path::new("/"), &SearchQuery::new("Needle"))
-			.await
-			.unwrap();
+		let matches = search_volume(
+			&fs,
+			fs.search_index(),
+			Path::new("/"),
+			&SearchQuery::new("Needle"),
+		)
+		.await
+		.unwrap();
 		assert_eq!(matches.len(), 1);
 		assert_eq!((matches[0].line, matches[0].column), (3001, 3));
 		assert_eq!(matches[0].line_text, "a Needle end");
 		fs::write(host.join("text"), b"new external text\n").unwrap();
 		assert!(decode_sig_xattr(&Volume::stat(&fs, path).await.unwrap(), &raw).is_none());
 		fs.search_index().unwrap().notify_reset();
-		let found = fs
-			.search(Path::new("/"), &SearchQuery::new("external"))
-			.await
-			.unwrap();
+		let found = search_volume(
+			&fs,
+			fs.search_index(),
+			Path::new("/"),
+			&SearchQuery::new("external"),
+		)
+		.await
+		.unwrap();
 		assert_eq!(found.len(), 1);
 		assert_eq!((found[0].line, found[0].column), (1, 5));
 	});
@@ -1046,7 +1060,8 @@ fn path_xattrs_search_and_external_changes() {
 
 #[test]
 fn indexed_search_clone_tree_preserves_xattrs() {
-	use api::{IndexOptions, Search, SearchQuery, XATTR_SIG_NAME};
+	use api::sig::XATTR_SIG_NAME;
+	use api::{IndexOptions, SearchQuery, search_volume};
 	let scratch = Scratch::new();
 	let host = scratch.path().join("root");
 	fs::create_dir(&host).unwrap();
@@ -1071,10 +1086,14 @@ fn indexed_search_clone_tree_preserves_xattrs() {
 			.await
 			.unwrap();
 		assert_eq!(snap_raw, raw);
-		let found = fs
-			.search(Path::new("/snap"), &SearchQuery::new("snapshot"))
-			.await
-			.unwrap();
+		let found = search_volume(
+			&fs,
+			fs.search_index(),
+			Path::new("/snap"),
+			&SearchQuery::new("snapshot"),
+		)
+		.await
+		.unwrap();
 		assert_eq!(found.len(), 1);
 		assert_eq!((found[0].line, found[0].column), (1, 5));
 	});
@@ -1086,8 +1105,8 @@ struct SearchReads<'a> {
 }
 
 impl Volume for SearchReads<'_> {
-	async fn walk(&self, path: &Path) -> io::Result<Vec<api::WalkEntry>> {
-		self.fs.walk(path).await
+	async fn list(&self, path: &Path) -> io::Result<Vec<api::WalkEntry>> {
+		Volume::list(self.fs, path).await
 	}
 	async fn getxattr(&self, path: &Path, name: &std::ffi::CStr) -> io::Result<Vec<u8>> {
 		Volume::getxattr(self.fs, path, name).await
@@ -1101,15 +1120,49 @@ impl Volume for SearchReads<'_> {
 	}
 }
 
-impl api::Search for SearchReads<'_> {
-	fn search_index(&self) -> Option<&api::SearchIndex> {
-		api::Search::search_index(self.fs)
-	}
+#[test]
+fn list_is_sorted_single_component_and_does_not_follow_symlinks() {
+	let (_scratch, host, root) = root();
+	fs::create_dir(host.join("sub")).unwrap();
+	fs::write(host.join("sub/inside.txt"), b"x").unwrap();
+	fs::write(host.join("alpha.txt"), b"a").unwrap();
+	symlink("sub", host.join("link")).unwrap();
+	let fs = filesystem(root, false);
+	run(async {
+		let entries = Volume::list(&fs, Path::new("/")).await.unwrap();
+		let paths: Vec<_> = entries.iter().map(|e| e.path.as_path()).collect();
+		assert_eq!(
+			paths,
+			vec![Path::new("alpha.txt"), Path::new("link"), Path::new("sub")]
+		);
+		assert_eq!(entries[1].attr.mode & 0o170000, 0o120000);
+		assert_eq!(
+			Volume::list(&fs, Path::new("/missing"))
+				.await
+				.unwrap_err()
+				.raw_os_error(),
+			Some(libc::ENOENT)
+		);
+		assert_eq!(
+			Volume::list(&fs, Path::new("/alpha.txt"))
+				.await
+				.unwrap_err()
+				.raw_os_error(),
+			Some(libc::ENOTDIR)
+		);
+		assert_eq!(
+			Volume::list(&fs, Path::new("/link"))
+				.await
+				.unwrap_err()
+				.raw_os_error(),
+			Some(libc::ENOTDIR)
+		);
+	});
 }
 
 #[test]
 fn indexed_read_ranges_skip_nonmatching_pages() {
-	use api::{IndexOptions, Search, SearchQuery};
+	use api::{IndexOptions, SearchQuery, search_volume};
 	let (_scratch, _host, root) = root();
 	let fs = filesystem(root, false).with_index(IndexOptions::default());
 	run(async {
@@ -1121,10 +1174,14 @@ fn indexed_read_ranges_skip_nonmatching_pages() {
 			fs: &fs,
 			ranges: std::cell::RefCell::new(Vec::new()),
 		};
-		let found = counted
-			.search(Path::new("/"), &SearchQuery::new("Needle"))
-			.await
-			.unwrap();
+		let found = search_volume(
+			&counted,
+			fs.search_index(),
+			Path::new("/"),
+			&SearchQuery::new("Needle"),
+		)
+		.await
+		.unwrap();
 		assert_eq!(found.len(), 1);
 		assert_eq!((found[0].line, found[0].column), (4097, 8));
 		assert!(
@@ -1136,11 +1193,15 @@ fn indexed_read_ranges_skip_nonmatching_pages() {
 		);
 		counted.ranges.borrow_mut().clear();
 		assert!(
-			counted
-				.search(Path::new("/"), &SearchQuery::new("ZZnotpresentZZ"))
-				.await
-				.unwrap()
-				.is_empty()
+			search_volume(
+				&counted,
+				fs.search_index(),
+				Path::new("/"),
+				&SearchQuery::new("ZZnotpresentZZ"),
+			)
+			.await
+			.unwrap()
+			.is_empty()
 		);
 		assert!(counted.ranges.borrow().is_empty());
 	});
@@ -1188,14 +1249,14 @@ fn path_xattrs_respect_namespace_root_and_symlinks() {
 
 struct RestartReads<'a> {
 	fs: &'a PassthroughFs,
-	walks: std::cell::Cell<usize>,
+	lists: std::cell::Cell<usize>,
 	reads: std::cell::RefCell<Vec<PathBuf>>,
 	xattrs: std::cell::RefCell<Vec<PathBuf>>,
 }
 impl Volume for RestartReads<'_> {
-	async fn walk(&self, path: &Path) -> io::Result<Vec<api::WalkEntry>> {
-		self.walks.set(self.walks.get() + 1);
-		self.fs.walk(path).await
+	async fn list(&self, path: &Path) -> io::Result<Vec<api::WalkEntry>> {
+		self.lists.set(self.lists.get() + 1);
+		Volume::list(self.fs, path).await
 	}
 	async fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
 		self.reads.borrow_mut().push(path.to_owned());
@@ -1215,15 +1276,10 @@ impl Volume for RestartReads<'_> {
 		Volume::setxattr(self.fs, path, name, value, flags).await
 	}
 }
-impl api::Search for RestartReads<'_> {
-	fn search_index(&self) -> Option<&api::SearchIndex> {
-		api::Search::search_index(self.fs)
-	}
-}
 
 #[test]
 fn search_root_snapshots_survive_restart_and_reconcile_only_offline_changes() {
-	use api::{IndexOptions, Search};
+	use api::IndexOptions;
 	let (_scratch, host, root) = root();
 	let fs = filesystem(root, false).with_index(IndexOptions::default());
 	run(async {
@@ -1233,34 +1289,54 @@ fn search_root_snapshots_survive_restart_and_reconcile_only_offline_changes() {
 		Volume::write(&fs, Path::new("/changed"), b"old\n")
 			.await
 			.unwrap();
-		fs.indexed_walk(Path::new("/")).await.unwrap();
+		fs.search_index()
+			.unwrap()
+			.indexed_walk(&fs, Path::new("/"))
+			.await
+			.unwrap();
 	});
 	drop(fs);
 	let fs = filesystem(File::open(&host).unwrap(), false).with_index(IndexOptions::default());
 	let counted = RestartReads {
 		fs: &fs,
-		walks: std::cell::Cell::new(0),
+		lists: std::cell::Cell::new(0),
 		reads: Default::default(),
 		xattrs: Default::default(),
 	};
 	run(async {
-		assert_eq!(counted.indexed_walk(Path::new("/")).await.unwrap().len(), 2);
+		assert_eq!(
+			fs.search_index()
+				.unwrap()
+				.indexed_walk(&counted, Path::new("/"))
+				.await
+				.unwrap()
+				.len(),
+			2
+		);
 		assert!(counted.reads.borrow().is_empty());
 		assert!(counted.xattrs.borrow().iter().all(|p| p == Path::new("/")));
-		counted.indexed_walk(Path::new("/")).await.unwrap();
-		assert_eq!(counted.walks.get(), 1);
+		fs.search_index()
+			.unwrap()
+			.indexed_walk(&counted, Path::new("/"))
+			.await
+			.unwrap();
+		assert_eq!(counted.lists.get(), 1);
 	});
 	drop(fs);
 	fs::write(host.join("changed"), b"new\n").unwrap();
 	let fs = filesystem(File::open(&host).unwrap(), false).with_index(IndexOptions::default());
 	let counted = RestartReads {
 		fs: &fs,
-		walks: std::cell::Cell::new(0),
+		lists: std::cell::Cell::new(0),
 		reads: Default::default(),
 		xattrs: Default::default(),
 	};
 	run(async {
-		counted.indexed_walk(Path::new("/")).await.unwrap();
+		fs.search_index()
+			.unwrap()
+			.indexed_walk(&counted, Path::new("/"))
+			.await
+			.unwrap();
 		assert_eq!(*counted.reads.borrow(), [PathBuf::from("/changed")]);
 	});
 }
@@ -1291,6 +1367,7 @@ fn save_and_restore_across_relocated_roots_preserves_inodes_renames_and_handles(
 					mode: 0o644,
 					umask: 0,
 					flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+					fuse_flags: 0,
 				},
 			)
 			.await
@@ -1380,6 +1457,7 @@ fn save_refuses_open_unlinked_file() {
 					mode: 0o600,
 					umask: 0,
 					flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+					fuse_flags: 0,
 				},
 			)
 			.await
@@ -1388,4 +1466,104 @@ fn save_refuses_open_unlinked_file() {
 		let err = fs.save_state().await.unwrap_err();
 		assert_eq!(err.kind(), io::ErrorKind::Unsupported);
 	});
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fuse_handle_killpriv_v2() {
+	use crate::abi::{
+		FATTR_KILL_SUIDGID, FUSE_HANDLE_KILLPRIV_V2, FUSE_OPEN_KILL_SUIDGID, FUSE_PARALLEL_DIROPS,
+		FUSE_WRITE_KILL_SUIDGID,
+	};
+
+	let (_dir, path, root) = root();
+	let ctx = Context::default();
+	let fs = filesystem(root, false);
+
+	let caps = run(Fuse::init(&fs, u32::MAX)).unwrap();
+	assert_eq!(
+		caps & (FUSE_HANDLE_KILLPRIV_V2 | FUSE_PARALLEL_DIROPS),
+		FUSE_HANDLE_KILLPRIV_V2 | FUSE_PARALLEL_DIROPS
+	);
+
+	// A write carrying FUSE_WRITE_KILL_SUIDGID clears both setuid and setgid.
+	fs::write(path.join("written"), b"data").unwrap();
+	fs::set_permissions(path.join("written"), fs::Permissions::from_mode(0o6755)).unwrap();
+	let entry = run(fs.lookup(&ctx, ROOT_ID, c"written")).unwrap();
+	let (fh, _) = run(fs.open(&ctx, entry.inode, libc::O_RDWR as u32, 0)).unwrap();
+	let mut guest = Guest::new(4, vec![Extent { offset: 0, len: 4 }]);
+	guest.bytes().copy_from_slice(b"next");
+	assert_eq!(
+		run(Fuse::write(
+			&fs,
+			&ctx,
+			entry.inode,
+			fh,
+			&mut guest,
+			4,
+			0,
+			FUSE_WRITE_KILL_SUIDGID,
+		))
+		.unwrap(),
+		4
+	);
+	run(fs.release(&ctx, entry.inode, 0, fh)).unwrap();
+	assert_eq!(
+		fs::metadata(path.join("written")).unwrap().mode() & 0o6000,
+		0
+	);
+
+	// A truncating setattr carrying FATTR_KILL_SUIDGID clears both bits.
+	fs::write(path.join("truncated"), b"data").unwrap();
+	fs::set_permissions(path.join("truncated"), fs::Permissions::from_mode(0o6755)).unwrap();
+	let entry = run(fs.lookup(&ctx, ROOT_ID, c"truncated")).unwrap();
+	let (attr, _) = run(Fuse::setattr(
+		&fs,
+		&ctx,
+		entry.inode,
+		Attr {
+			size: 2,
+			..Attr::default()
+		},
+		None,
+		FATTR_SIZE | FATTR_KILL_SUIDGID,
+	))
+	.unwrap();
+	assert_eq!(attr.size, 2);
+	assert_eq!(attr.mode & 0o6000, 0);
+
+	// setgid without group-execute is preserved, as clear_suid_sgid specifies.
+	fs::write(path.join("sgid"), b"data").unwrap();
+	fs::set_permissions(path.join("sgid"), fs::Permissions::from_mode(0o2644)).unwrap();
+	let entry = run(fs.lookup(&ctx, ROOT_ID, c"sgid")).unwrap();
+	let (attr, _) = run(Fuse::setattr(
+		&fs,
+		&ctx,
+		entry.inode,
+		Attr {
+			size: 2,
+			..Attr::default()
+		},
+		None,
+		FATTR_SIZE | FATTR_KILL_SUIDGID,
+	))
+	.unwrap();
+	assert_eq!(attr.mode & 0o7777, 0o2644);
+
+	// An O_TRUNC open carrying FUSE_OPEN_KILL_SUIDGID clears both bits.
+	fs::write(path.join("opened"), b"data").unwrap();
+	fs::set_permissions(path.join("opened"), fs::Permissions::from_mode(0o6755)).unwrap();
+	let entry = run(fs.lookup(&ctx, ROOT_ID, c"opened")).unwrap();
+	let (fh, _) = run(fs.open(
+		&ctx,
+		entry.inode,
+		libc::O_RDWR as u32 | libc::O_TRUNC as u32,
+		FUSE_OPEN_KILL_SUIDGID,
+	))
+	.unwrap();
+	run(fs.release(&ctx, entry.inode, 0, fh)).unwrap();
+	assert_eq!(
+		fs::metadata(path.join("opened")).unwrap().mode() & 0o6000,
+		0
+	);
 }

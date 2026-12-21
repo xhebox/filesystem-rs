@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 
-use crate::fuse::{Attr, DirEntry, unsupported};
+use crate::fuse::{Attr, unsupported};
 
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
@@ -26,18 +26,19 @@ pub trait VolumeWriter<'v>: Send {
 	fn finish(self: Box<Self>) -> BoxFuture<'v, io::Result<()>>;
 }
 
-/// An entry beneath the root of a [`Volume::walk`].
+/// An entry returned by [`Volume::list`] or [`Walker::next`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WalkEntry {
-	/// Path relative to the walk root.
+	/// Single-component name for [`Volume::list`], or path relative to the
+	/// walk root for [`Walker`], [`walk`], and [`walk_excluding`].
 	pub path: PathBuf,
 	/// Attributes of the entry itself, never of a symlink's target.
 	pub attr: Attr,
 }
 
-/// Path-addressed operations on a volume, for callers outside a guest.
+/// Path-addressed I/O primitives on a volume, for callers outside a guest.
 ///
-/// Unsupported operations return `ENOSYS`; `walk` defaults to `list` + `stat`.
+/// Unsupported operations return `ENOSYS`.
 #[allow(async_fn_in_trait)]
 pub trait Volume {
 	/// Reads an extended attribute without following the final symlink.
@@ -79,33 +80,6 @@ pub trait Volume {
 		Err(unsupported())
 	}
 
-	/// Lists all descendants of `root`, sorted by relative path, excluding root.
-	/// Symlinks are reported without following them.
-	///
-	/// A missing root returns `ENOENT`; a non-directory or symlink root returns
-	/// `ENOTDIR`. Entry errors propagate; unrepresentable names return
-	/// [`InvalidData`](io::ErrorKind::InvalidData), as in [`name_to_path`].
-	///
-	/// Enumeration and result memory are O(n), sorting is O(n log n). No paging,
-	/// streaming, or cancellation is provided. Concurrent mutations may produce
-	/// a mixed view unless the backend supplies snapshot consistency.
-	///
-	/// Defaults to [`list`](Volume::list) + [`stat`](Volume::stat); backends may
-	/// override it with native traversal.
-	async fn walk(&self, root: &Path) -> io::Result<Vec<WalkEntry>> {
-		walk_with_listing_excluding(self, root, &[]).await
-	}
-
-	/// Like [`walk`](Volume::walk), without descending into or emitting any
-	/// directory whose relative path ends with an entry in `skip_trees`
-	/// (for example `".git/objects"`).
-	async fn walk_excluding(&self, root: &Path, skip_trees: &[&str]) -> io::Result<Vec<WalkEntry>> {
-		if skip_trees.is_empty() {
-			return self.walk(root).await;
-		}
-		walk_with_listing_excluding(self, root, skip_trees).await
-	}
-
 	/// Writes `data` to `path`, creating the file if absent or truncating it if
 	/// present.
 	async fn write(&self, _path: &Path, _data: &[u8]) -> io::Result<()> {
@@ -133,8 +107,13 @@ pub trait Volume {
 		Err(unsupported())
 	}
 
-	/// Lists the direct entries of the directory at `path`.
-	async fn list(&self, _path: &Path) -> io::Result<Vec<DirEntry>> {
+	/// Lists the direct entries of the directory at `path`, sorted by path,
+	/// with each entry's own [`Attr`] (never a symlink's target).
+	///
+	/// Returned [`WalkEntry::path`] values are single path components relative to
+	/// `path`. A missing directory returns `ENOENT`; a non-directory or symlink
+	/// returns `ENOTDIR`.
+	async fn list(&self, _path: &Path) -> io::Result<Vec<WalkEntry>> {
 		Err(unsupported())
 	}
 
@@ -207,14 +186,6 @@ impl<V: Volume + ?Sized> Volume for &V {
 		(**self).read_range(path, offset, len).await
 	}
 
-	async fn walk(&self, root: &Path) -> io::Result<Vec<WalkEntry>> {
-		(**self).walk(root).await
-	}
-
-	async fn walk_excluding(&self, root: &Path, skip_trees: &[&str]) -> io::Result<Vec<WalkEntry>> {
-		(**self).walk_excluding(root, skip_trees).await
-	}
-
 	async fn write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
 		(**self).write(path, data).await
 	}
@@ -235,7 +206,7 @@ impl<V: Volume + ?Sized> Volume for &V {
 		(**self).symlink(target, link).await
 	}
 
-	async fn list(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+	async fn list(&self, path: &Path) -> io::Result<Vec<WalkEntry>> {
 		(**self).list(path).await
 	}
 
@@ -366,16 +337,6 @@ impl<V: Volume> Volume for SubVolume<V> {
 		self.inner.read_range(&path, offset, len).await
 	}
 
-	async fn walk(&self, root: &Path) -> io::Result<Vec<WalkEntry>> {
-		let root = self.resolve(root)?;
-		self.inner.walk(&root).await
-	}
-
-	async fn walk_excluding(&self, root: &Path, skip_trees: &[&str]) -> io::Result<Vec<WalkEntry>> {
-		let root = self.resolve(root)?;
-		self.inner.walk_excluding(&root, skip_trees).await
-	}
-
 	async fn write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
 		let path = self.resolve(path)?;
 		self.inner.write(&path, data).await
@@ -401,7 +362,7 @@ impl<V: Volume> Volume for SubVolume<V> {
 		self.inner.symlink(target, &link).await
 	}
 
-	async fn list(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+	async fn list(&self, path: &Path) -> io::Result<Vec<WalkEntry>> {
 		let path = self.resolve(path)?;
 		self.inner.list(&path).await
 	}
@@ -450,50 +411,162 @@ impl<V: Volume> Volume for SubVolume<V> {
 	}
 }
 
-/// Returns `true` when `rel_path` ends with any non-empty path suffix in
-/// `skip_trees` (such as `".git/objects"`).
+/// Returns `true` when `rel_path` matches any non-empty rule in `skip_trees`.
+///
+/// Rules starting with `/` are anchored to the walk root (for example `"/git"`
+/// matches `"git"` and `"git/..."`, not `"sub/git"` or `"gitignore"`). Rules
+/// without a leading `/` match by path component suffix (for example
+/// `".git/objects"` matches `".git/objects"` and `"sub/.git/objects"`).
 pub fn should_skip_subtree(rel_path: &Path, skip_trees: &[&str]) -> bool {
-	skip_trees
-		.iter()
-		.any(|suffix| !suffix.is_empty() && rel_path.ends_with(suffix))
+	if rel_path.as_os_str().is_empty() {
+		return false;
+	}
+	skip_trees.iter().any(|rule| {
+		if rule.is_empty() {
+			return false;
+		}
+		if let Some(rest) = rule.strip_prefix('/') {
+			let anchored = rest.trim_start_matches('/');
+			!anchored.is_empty() && rel_path.starts_with(anchored)
+		} else {
+			rel_path.ends_with(rule)
+		}
+	})
 }
 
-/// Lists and stats each entry, skipping directories matched by `skip_trees`,
-/// then sorts by relative path.
-async fn walk_with_listing_excluding<V: Volume + ?Sized>(
-	volume: &V,
+struct DirFrame {
+	rel_path: PathBuf,
+	depth: usize,
+	entries: Vec<WalkEntry>,
+	next: usize,
+}
+
+/// Iterative, component-wise lexicographical DFS walker backed by [`Volume::list`].
+///
+/// Directories are yielded before descending into them. Call
+/// [`skip_dir`](Self::skip_dir) immediately after receiving a directory entry
+/// to prune its entire subtree without calling [`Volume::list`] on it.
+///
+/// # Subtree Pruning Contract
+///
+/// Calling `skip_dir()` asserts that the just-yielded directory and **all** of
+/// its descendants cannot possibly be selected. If a rule set contains a
+/// negation exception inside the directory (for example `!dir/keep`), do not
+/// call `skip_dir()`; filter entries individually instead.
+pub struct Walker {
+	root: PathBuf,
+	max_depth: Option<usize>,
+	pending_dir: Option<(PathBuf, usize)>,
+	stack: Vec<DirFrame>,
+}
+
+impl Walker {
+	pub fn new(root: impl Into<PathBuf>) -> Self {
+		Self {
+			root: root.into(),
+			max_depth: None,
+			pending_dir: Some((PathBuf::new(), 0)),
+			stack: Vec::new(),
+		}
+	}
+
+	/// Limits how deep the walker descends below `root`.
+	///
+	/// `Some(0)` enumerates no children; `Some(1)` yields only direct children
+	/// of `root`.
+	pub fn with_max_depth(mut self, max_depth: Option<usize>) -> Self {
+		self.max_depth = max_depth;
+		self
+	}
+
+	/// Prunes the directory just returned by [`next`](Self::next) so its
+	/// children are never passed to [`Volume::list`].
+	///
+	/// Has no effect if the last yielded entry was not a directory or was
+	/// already skipped.
+	pub fn skip_dir(&mut self) {
+		self.pending_dir = None;
+	}
+
+	/// Advances to the next entry in component-wise lexicographical DFS order.
+	///
+	/// Symlinks are yielded without following them.
+	pub async fn next<V: Volume + ?Sized>(&mut self, volume: &V) -> io::Result<Option<WalkEntry>> {
+		loop {
+			if let Some((rel_path, depth)) = self.pending_dir.take() {
+				if self.max_depth.is_some_and(|max| depth >= max) {
+					continue;
+				}
+				let full = if rel_path.as_os_str().is_empty() {
+					self.root.clone()
+				} else {
+					self.root.join(&rel_path)
+				};
+				let mut entries = volume.list(&full).await?;
+				entries.sort_by(|a, b| a.path.cmp(&b.path));
+				self.stack.push(DirFrame {
+					rel_path,
+					depth,
+					entries,
+					next: 0,
+				});
+			}
+
+			let Some(frame) = self.stack.last_mut() else {
+				return Ok(None);
+			};
+			if frame.next >= frame.entries.len() {
+				self.stack.pop();
+				continue;
+			}
+			let raw = frame.entries[frame.next].clone();
+			frame.next += 1;
+			let entry = WalkEntry {
+				path: frame.rel_path.join(&raw.path),
+				attr: raw.attr,
+			};
+			if entry.attr.mode & S_IFMT == S_IFDIR {
+				self.pending_dir = Some((entry.path.clone(), frame.depth + 1));
+			}
+			return Ok(Some(entry));
+		}
+	}
+}
+
+/// Lists all descendants of `root`, sorted by relative path, excluding `root`.
+/// Symlinks are reported without following them.
+///
+/// A missing root returns `ENOENT`; a non-directory or symlink root returns
+/// `ENOTDIR`.
+pub async fn walk<V: Volume + ?Sized>(vol: &V, root: &Path) -> io::Result<Vec<WalkEntry>> {
+	walk_excluding(vol, root, &[]).await
+}
+
+/// Like [`walk`], without descending into or emitting any directory matched by
+/// [`should_skip_subtree`].
+pub async fn walk_excluding<V: Volume + ?Sized>(
+	vol: &V,
 	root: &Path,
 	skip_trees: &[&str],
 ) -> io::Result<Vec<WalkEntry>> {
-	let attr = volume.stat(root).await?;
-	if attr.mode & S_IFMT != S_IFDIR {
-		return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
-	}
+	let mut walker = Walker::new(root);
 	let mut out = Vec::new();
-	let mut pending = vec![(root.to_path_buf(), PathBuf::new())];
-	while let Some((directory, relative)) = pending.pop() {
-		let mut entries = volume.list(&directory).await?;
-		entries.sort_by(|a, b| a.name.cmp(&b.name));
-		for entry in entries {
-			let name = name_to_path(&entry.name)?;
-			let child = directory.join(&name);
-			let path = relative.join(&name);
-			let attr = volume.stat(&child).await?;
-			if attr.mode & S_IFMT == S_IFDIR {
-				if should_skip_subtree(&path, skip_trees) {
-					continue;
-				}
-				pending.push((child, path.clone()));
-			}
-			out.push(WalkEntry { path, attr });
+	while let Some(entry) = walker.next(vol).await? {
+		if entry.attr.mode & S_IFMT == S_IFDIR
+			&& !skip_trees.is_empty()
+			&& should_skip_subtree(&entry.path, skip_trees)
+		{
+			walker.skip_dir();
+			continue;
 		}
+		out.push(entry);
 	}
-	out.sort_by(|a, b| a.path.cmp(&b.path));
 	Ok(out)
 }
 
-/// Converts [`DirEntry::name`] to a path: raw bytes on Unix, UTF-8 elsewhere.
-/// Invalid UTF-8 on non-Unix platforms returns [`InvalidData`](io::ErrorKind::InvalidData).
+/// Converts a raw directory entry name to a path: raw bytes on Unix, UTF-8
+/// elsewhere. Invalid UTF-8 on non-Unix platforms returns
+/// [`InvalidData`](io::ErrorKind::InvalidData).
 pub fn name_to_path(name: &[u8]) -> io::Result<PathBuf> {
 	#[cfg(unix)]
 	{

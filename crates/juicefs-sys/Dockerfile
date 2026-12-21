@@ -8,11 +8,13 @@
 # These are the {os}-{arch} names used by boxfs-juicefs-sys releases.
 
 ARG TARGET_OS=linux
+ARG JUICEFS_TAGS=netgo,osusergo,nogspt,nogs,noobs,notos,nobos,noqiniu,noks3,noibmcos,noqingstor,noufile,nob2,noswift,nostorj,nohdfs,nosftp,nonfs,nocifs,nodragonfly,notikv,noetcd,nobadger,noazure,nooss,nocos
 
 # The Linux build stage is Alpine, whose `cc` is musl's: the archive is linked
 # into a musl-static binary, and cgo's C half (SQLite included) has to be the
 # same libc as the rest of the process.
 FROM golang:1.25-alpine AS build-linux
+ARG JUICEFS_TAGS
 RUN apk add --no-cache build-base binutils patch
 
 WORKDIR /src
@@ -25,7 +27,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 	&& mkdir -p /out \
 	&& CGO_ENABLED=1 go build -mod=vendor -buildmode=c-archive -trimpath \
 		-ldflags="-w -X=runtime.godebugDefault=asyncpreemptoff=1" \
-		-tags=netgo,osusergo,nogspt -o /out/libjuicefs.a . \
+		-tags=${JUICEFS_TAGS} -o /out/libjuicefs.a . \
 	&& objcopy --remove-section=.init_array \
 		--redefine-sym "_rt0_$(go env GOARCH)_linux_lib=juicefs_rt0" \
 		--globalize-symbol=juicefs_rt0 \
@@ -41,6 +43,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # `TLS_SLOT_APP` branch (`DATA runtime.tls_g = 16`, `NOPTR`) so the archive
 # carries no initial-exec `.tbss` relocations that Bionic's `dlopen` rejects.
 FROM golang:1.25-bookworm AS build-android
+ARG JUICEFS_TAGS
 # `unzip`, not `python3 -m zipfile`: the NDK's per-API compilers are symlinks
 # to `clang`, and only unzip recreates them with their exec bits.
 RUN apt-get update && apt-get install -y --no-install-recommends unzip patch \
@@ -69,7 +72,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 		AR=llvm-ar \
 		go build -mod=vendor -overlay=/tmp/overlay.json -buildmode=c-archive -trimpath \
 		-ldflags="-s -w -X=runtime.godebugDefault=asyncpreemptoff=1" \
-		-tags=netgo,osusergo,nogspt -o /out/libjuicefs.a . \
+		-tags=${JUICEFS_TAGS} -o /out/libjuicefs.a . \
 	&& ld.lld -r --whole-archive /out/libjuicefs.a -o /out/juicefs.o \
 	&& llvm-objcopy --remove-section=.init_array --strip-debug \
 		--redefine-sym "_rt0_arm64_linux_lib=juicefs_rt0" \
@@ -79,6 +82,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 FROM ghcr.io/crazy-max/osxcross:15.5-r0-alpine AS osxcross
 FROM golang:1.25.14-alpine3.24 AS build-macos
+ARG JUICEFS_TAGS
 RUN apk add --no-cache clang llvm lld musl-dev patch \
 	&& ln -s /usr/bin/llvm-ar /usr/local/bin/ar
 # osxcross's ld64 asserts on arm64 addends >= 4 MiB during -r. Have Go
@@ -103,7 +107,7 @@ RUN --mount=type=bind,from=osxcross,source=/osxcross,target=/osxcross \
 	&& mkdir -p /out \
 	&& go build -mod=vendor -buildmode=c-archive -trimpath \
 		-ldflags="-s -w -X=runtime.godebugDefault=asyncpreemptoff=1" \
-		-tags=netgo,osusergo,nogspt -o /out/libjuicefs.a . \
+		-tags=${JUICEFS_TAGS} -o /out/libjuicefs.a . \
 	&& llvm-objcopy --remove-section=__DATA,__mod_init_func \
 		--globalize-symbol=__rt0_arm64_darwin_lib \
 		--globalize-symbol=_juicefs_rt0 \

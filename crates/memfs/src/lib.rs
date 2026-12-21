@@ -14,14 +14,15 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::sync::Arc;
 
+use api::sig::FileSignatures;
 use api::{
 	Attr, Context, CreateArgs, DirEntry, DirentInfo, Entry, Fuse, GetxattrReply, Kstatfs,
 	ListxattrReply, Volume, WalkEntry, ZeroCopyReader, ZeroCopyWriter, name_to_path,
 };
-use api::{FileSignatures, IndexOptions, Search, SearchIndex};
+use api::{IndexOptions, SearchIndex};
 use imbl::{HashMap as ImHashMap, OrdMap, Vector};
 
 const PAGE_SIZE: usize = 4096;
@@ -209,6 +210,54 @@ impl MemFs {
 		self.index = Some(Arc::new(SearchIndex::new(options)));
 	}
 
+	pub fn search_index(&self) -> Option<&SearchIndex> {
+		self.index.as_deref()
+	}
+
+	/// Computes page signatures and exact newline counts directly from in-memory pages.
+	pub fn native_file_signatures(&self, path: &Path) -> io::Result<Option<FileSignatures>> {
+		self.with(|state| {
+			let (parent, name) = state.resolve_parent(path)?;
+			let ino = state.lookup_child(parent, &name)?;
+			let node = state.tree.node(ino)?;
+			let NodeKind::File { pages } = &node.kind else {
+				return Ok(None);
+			};
+			let size = node.attr.size as usize;
+			let mut sigs = FileSignatures {
+				pages: Vec::new(),
+				newlines: Vec::new(),
+			};
+			for p in 0..size.div_ceil(PAGE_SIZE) {
+				let start = p * PAGE_SIZE;
+				let end = (start + PAGE_SIZE + api::sig::SEARCH_OVERLAP).min(size);
+				let mut window = Vec::with_capacity(end - start);
+				for offset in start..end {
+					window.push(
+						pages
+							.get(offset / PAGE_SIZE)
+							.and_then(|p| p.as_ref())
+							.map_or(0, |p| p[offset % PAGE_SIZE]),
+					);
+				}
+				if window.contains(&0) {
+					return Ok(Some(FileSignatures {
+						pages: Vec::new(),
+						newlines: Vec::new(),
+					}));
+				}
+				sigs.pages.push(api::sig::compute_page_sig(&window));
+				sigs.newlines.push(
+					window[..PAGE_SIZE.min(size - start)]
+						.iter()
+						.filter(|&&b| b == b'\n')
+						.count() as u16,
+				);
+			}
+			Ok(Some(sigs))
+		})
+	}
+
 	/// Creates a new empty in-memory file system.
 	pub fn new(read_only: bool) -> Self {
 		Self {
@@ -302,8 +351,16 @@ impl FsState {
 		if valid & FATTR_GID != 0 {
 			node.attr.gid = attr.gid;
 		}
+		if valid & (FATTR_UID | FATTR_GID) != 0 {
+			clear_capability(node);
+			clear_suid_sgid_node(node);
+		}
 		if valid & FATTR_SIZE != 0 {
 			truncate_node(node, attr.size)?;
+			clear_capability(node);
+			if valid & api::FATTR_KILL_SUIDGID != 0 {
+				clear_suid_sgid_node(node);
+			}
 		}
 		if valid & FATTR_ATIME != 0 {
 			node.attr.atime = attr.atime;
@@ -622,7 +679,13 @@ impl FsState {
 		Ok(())
 	}
 
-	fn open(&mut self, inode: Inode, flags: u32, directory: bool) -> io::Result<Handle> {
+	fn open(
+		&mut self,
+		inode: Inode,
+		flags: u32,
+		fuse_flags: u32,
+		directory: bool,
+	) -> io::Result<Handle> {
 		let access = flags & O_ACCMODE;
 		if self.read_only && (access != O_RDONLY || flags & O_TRUNC != 0) {
 			return Err(errno(libc::EROFS));
@@ -640,6 +703,10 @@ impl FsState {
 		}
 		if !directory && flags & O_TRUNC != 0 {
 			truncate_node(node, 0)?;
+			clear_capability(node);
+			if fuse_flags & api::FUSE_OPEN_KILL_SUIDGID != 0 {
+				clear_suid_sgid_node(node);
+			}
 		}
 		self.allocate_handle(OpenHandle {
 			inode,
@@ -654,6 +721,7 @@ impl FsState {
 		parent: Inode,
 		name: &[u8],
 		flags: u32,
+		fuse_flags: u32,
 		mode: u32,
 		umask: u32,
 	) -> io::Result<(Entry, Handle)> {
@@ -663,7 +731,7 @@ impl FsState {
 			if flags & O_EXCL != 0 {
 				return Err(errno(libc::EEXIST));
 			}
-			let handle = self.open(existing_ino, flags, false)?;
+			let handle = self.open(existing_ino, flags, fuse_flags, false)?;
 			let entry = Self::entry(self.tree.node(existing_ino)?);
 			return Ok((entry, handle));
 		}
@@ -894,30 +962,20 @@ impl FsState {
 		Ok((parent, name))
 	}
 
-	fn walk(&self, root: &Path, skip_trees: &[&str]) -> io::Result<Vec<WalkEntry>> {
-		let parts = split_path(root)?;
-		let root_ino = self.resolve_dir(&parts)?;
-		let mut out = Vec::new();
-		let mut pending = vec![(root_ino, PathBuf::new())];
-		while let Some((ino, relative)) = pending.pop() {
-			let node = self.tree.node(ino)?;
-			let NodeKind::Dir { entries, .. } = &node.kind else {
-				continue;
-			};
-			for (name, &child_ino) in entries {
-				let child = self.tree.node(child_ino)?;
-				let path = relative.join(name_to_path(name)?);
-				if child.is_dir() {
-					if api::should_skip_subtree(&path, skip_trees) {
-						continue;
-					}
-					pending.push((child_ino, path.clone()));
-				}
-				out.push(WalkEntry {
-					path,
-					attr: child.attr,
-				});
-			}
+	fn list(&self, path: &Path) -> io::Result<Vec<WalkEntry>> {
+		let parts = split_path(path)?;
+		let dir_ino = self.resolve_dir(&parts)?;
+		let node = self.tree.node(dir_ino)?;
+		let NodeKind::Dir { entries, .. } = &node.kind else {
+			return Err(errno(libc::ENOTDIR));
+		};
+		let mut out = Vec::with_capacity(entries.len());
+		for (name, &child_ino) in entries {
+			let child = self.tree.node(child_ino)?;
+			out.push(WalkEntry {
+				path: name_to_path(name)?,
+				attr: child.attr,
+			});
 		}
 		out.sort_by(|a, b| a.path.cmp(&b.path));
 		Ok(out)
@@ -1005,12 +1063,26 @@ fn write_into_node(node: &mut Node, offset: u64, data: &[u8]) -> io::Result<usiz
 	Ok(written)
 }
 
+fn clear_capability(node: &mut Node) {
+	node.xattrs.remove(b"security.capability".as_slice());
+}
+
+fn clear_suid_sgid_node(node: &mut Node) {
+	let file_type = node.attr.mode & S_IFMT;
+	let perm = node.attr.mode & 0o7777;
+	node.attr.mode = file_type | api::clear_suid_sgid(perm);
+}
+
 impl Fuse for MemFs {
 	type Inode = u64;
 	type Handle = u64;
 
 	async fn init(&self, capable: u32) -> io::Result<u32> {
-		Ok(capable & (FUSE_ASYNC_READ | FUSE_BIG_WRITES))
+		Ok(capable
+			& (FUSE_ASYNC_READ
+				| FUSE_BIG_WRITES
+				| api::FUSE_PARALLEL_DIROPS
+				| api::FUSE_HANDLE_KILLPRIV_V2))
 	}
 
 	async fn lookup(&self, _ctx: &Context, parent: u64, name: &CStr) -> io::Result<Entry> {
@@ -1120,10 +1192,16 @@ impl Fuse for MemFs {
 		self.with(|state| state.link(inode, newparent, newname.to_bytes()))
 	}
 
-	async fn open(&self, _ctx: &Context, inode: u64, flags: u32) -> io::Result<(u64, u32)> {
+	async fn open(
+		&self,
+		_ctx: &Context,
+		inode: u64,
+		flags: u32,
+		fuse_flags: u32,
+	) -> io::Result<(u64, u32)> {
 		self.with(|state| {
 			state
-				.open(inode, flags, false)
+				.open(inode, flags, fuse_flags, false)
 				.map(|h| (h, FOPEN_DIRECT_IO))
 		})
 	}
@@ -1142,6 +1220,7 @@ impl Fuse for MemFs {
 					parent,
 					name.to_bytes(),
 					args.flags,
+					args.fuse_flags,
 					args.mode,
 					args.umask,
 				)
@@ -1201,6 +1280,7 @@ impl Fuse for MemFs {
 		input: &mut dyn ZeroCopyReader,
 		size: u32,
 		offset: u64,
+		write_flags: u32,
 	) -> io::Result<usize> {
 		self.with(|state| {
 			state.writable()?;
@@ -1226,6 +1306,10 @@ impl Fuse for MemFs {
 				let n = write_into_node(node, at, slice)?;
 				at += n as u64;
 				total += n;
+			}
+			clear_capability(node);
+			if write_flags & api::FUSE_WRITE_KILL_SUIDGID != 0 {
+				clear_suid_sgid_node(node);
 			}
 			Ok(total)
 		})
@@ -1321,22 +1405,7 @@ impl Fuse for MemFs {
 	}
 
 	async fn opendir(&self, _ctx: &Context, inode: u64) -> io::Result<u64> {
-		self.with(|state| state.open(inode, O_RDONLY, true))
-	}
-
-	async fn readdir(
-		&self,
-		_ctx: &Context,
-		_inode: u64,
-		handle: u64,
-		size: u32,
-		offset: u64,
-	) -> io::Result<Vec<DirEntry>> {
-		self.with(|state| {
-			state
-				.read_dir(handle, offset, size as usize)
-				.map(|(_, entries)| entries)
-		})
+		self.with(|state| state.open(inode, O_RDONLY, 0, true))
 	}
 
 	async fn readdirplus(
@@ -1466,14 +1535,6 @@ impl Volume for MemFs {
 		})
 	}
 
-	async fn walk(&self, root: &Path) -> io::Result<Vec<WalkEntry>> {
-		self.with(|state| state.walk(root, &[]))
-	}
-
-	async fn walk_excluding(&self, root: &Path, skip_trees: &[&str]) -> io::Result<Vec<WalkEntry>> {
-		self.with(|state| state.walk(root, skip_trees))
-	}
-
 	async fn write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
 		async {
 			self.with(|state| {
@@ -1551,31 +1612,8 @@ impl Volume for MemFs {
 		})
 	}
 
-	async fn list(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
-		self.with(|state| {
-			let parts = split_path(path)?;
-			let ino = state.resolve_dir(&parts)?;
-			let dir = state.tree.node(ino)?;
-			let NodeKind::Dir { entries, .. } = &dir.kind else {
-				return Err(errno(libc::ENOTDIR));
-			};
-			let mut out = Vec::with_capacity(entries.len());
-			for (idx, (name, &child_ino)) in entries.iter().enumerate() {
-				let kind = state
-					.tree
-					.nodes
-					.get(&child_ino)
-					.map(Node::dt_type)
-					.unwrap_or(DT_REG);
-				out.push(DirEntry {
-					ino: child_ino,
-					offset: (idx + 1) as u64,
-					type_: kind,
-					name: name.clone(),
-				});
-			}
-			Ok(out)
-		})
+	async fn list(&self, path: &Path) -> io::Result<Vec<WalkEntry>> {
+		self.with(|state| state.list(path))
 	}
 
 	async fn create_dir(&self, path: &Path) -> io::Result<()> {
@@ -1877,71 +1915,9 @@ fn errno(code: libc::c_int) -> io::Error {
 	io::Error::from_raw_os_error(code)
 }
 
-impl Search for MemFs {
-	fn search_index(&self) -> Option<&SearchIndex> {
-		self.index.as_deref()
-	}
-	async fn native_page_signatures(
-		&self,
-		path: &Path,
-		attr: &Attr,
-	) -> io::Result<Option<Vec<api::PageSig>>> {
-		Ok(self
-			.native_file_signatures(path, attr)
-			.await?
-			.map(|s| s.pages))
-	}
-	async fn native_file_signatures(
-		&self,
-		path: &Path,
-		_attr: &Attr,
-	) -> io::Result<Option<FileSignatures>> {
-		self.with(|state| {
-			let (parent, name) = state.resolve_parent(path)?;
-			let ino = state.lookup_child(parent, &name)?;
-			let node = state.tree.node(ino)?;
-			let NodeKind::File { pages } = &node.kind else {
-				return Ok(None);
-			};
-			let size = node.attr.size as usize;
-			let mut sigs = FileSignatures {
-				pages: Vec::new(),
-				newlines: Vec::new(),
-			};
-			for p in 0..size.div_ceil(PAGE_SIZE) {
-				let start = p * PAGE_SIZE;
-				let end = (start + PAGE_SIZE + api::SEARCH_OVERLAP).min(size);
-				let mut window = Vec::with_capacity(end - start);
-				for offset in start..end {
-					window.push(
-						pages
-							.get(offset / PAGE_SIZE)
-							.and_then(|p| p.as_ref())
-							.map_or(0, |p| p[offset % PAGE_SIZE]),
-					);
-				}
-				if window.contains(&0) {
-					return Ok(Some(FileSignatures {
-						pages: Vec::new(),
-						newlines: Vec::new(),
-					}));
-				}
-				sigs.pages.push(api::compute_page_sig(&window));
-				sigs.newlines.push(
-					window[..PAGE_SIZE.min(size - start)]
-						.iter()
-						.filter(|&&b| b == b'\n')
-						.count() as u16,
-				);
-			}
-			Ok(Some(sigs))
-		})
-	}
-}
-
 #[cfg(test)]
 mod tests {
-	use api::XATTR_SIG_NAME;
+	use api::sig::XATTR_SIG_NAME;
 	#[test]
 	fn indexed_search_short_folded_binary_and_multiple_groups() {
 		block_on(async {
@@ -1951,42 +1927,63 @@ mod tests {
 				let mut data = b"padding\n".repeat(40960);
 				data.extend_from_slice("préfix MixedCase!\n".as_bytes());
 				Volume::write(&fs, path, &data).await.unwrap();
-				let found = fs
-					.search(
-						Path::new("/"),
-						&api::SearchQuery::case_insensitive("mixedcase"),
-					)
-					.await
-					.unwrap();
+				let found = api::search_volume(
+					&fs,
+					fs.search_index(),
+					Path::new("/"),
+					&api::SearchQuery::case_insensitive("mixedcase"),
+				)
+				.await
+				.unwrap();
 				assert_eq!(found.len(), 1);
 				assert_eq!((found[0].line, found[0].column), (40961, 9));
 				assert!(
-					fs.search(Path::new("/"), &api::SearchQuery::new("mixedcase"))
-						.await
-						.unwrap()
-						.is_empty()
+					api::search_volume(
+						&fs,
+						fs.search_index(),
+						Path::new("/"),
+						&api::SearchQuery::new("mixedcase"),
+					)
+					.await
+					.unwrap()
+					.is_empty()
 				);
 				assert_eq!(
-					fs.search(Path::new("/"), &api::SearchQuery::new("!"))
-						.await
-						.unwrap()
-						.len(),
+					api::search_volume(
+						&fs,
+						fs.search_index(),
+						Path::new("/"),
+						&api::SearchQuery::new("!"),
+					)
+					.await
+					.unwrap()
+					.len(),
 					1
 				);
 				assert!(
-					fs.search(Path::new("/missing"), &api::SearchQuery::new(""))
-						.await
-						.unwrap()
-						.is_empty()
+					api::search_volume(
+						&fs,
+						fs.search_index(),
+						Path::new("/missing"),
+						&api::SearchQuery::new(""),
+					)
+					.await
+					.unwrap()
+					.is_empty()
 				);
 				Volume::write(&fs, path, b"binary\0MixedCase")
 					.await
 					.unwrap();
 				assert!(
-					fs.search(Path::new("/"), &api::SearchQuery::new("MixedCase"))
-						.await
-						.unwrap()
-						.is_empty()
+					api::search_volume(
+						&fs,
+						fs.search_index(),
+						Path::new("/"),
+						&api::SearchQuery::new("MixedCase"),
+					)
+					.await
+					.unwrap()
+					.is_empty()
 				);
 			}
 		});
@@ -2015,30 +2012,43 @@ mod tests {
 			let attr = Volume::stat(&fs, path).await.unwrap();
 			let raw = Volume::getxattr(&fs, path, XATTR_SIG_NAME).await.unwrap();
 			assert_eq!(
-				api::decode_sig_xattr(&attr, &raw),
+				api::sig::decode_sig_xattr(&attr, &raw),
 				Some(FileSignatures::compute(&data))
 			);
 			Volume::clone_tree(&fs, Path::new("/main"), Path::new("/snap"))
 				.await
 				.unwrap();
-			let found = fs
-				.search(Path::new("/main"), &api::SearchQuery::new("Needle"))
-				.await
-				.unwrap();
+			let found = api::search_volume(
+				&fs,
+				fs.search_index(),
+				Path::new("/main"),
+				&api::SearchQuery::new("Needle"),
+			)
+			.await
+			.unwrap();
 			assert_eq!(found.len(), 1);
 			assert_eq!((found[0].line, found[0].column), (1601, 8));
 			assert_eq!(found[0].line_text, "before Needle after");
 			Volume::write(&fs, path, b"replacement\n").await.unwrap();
 			assert!(
-				fs.search(Path::new("/main"), &api::SearchQuery::new("Needle"))
-					.await
-					.unwrap()
-					.is_empty()
-			);
-			let cloned_found = fs
-				.search(Path::new("/snap"), &api::SearchQuery::new("Needle"))
+				api::search_volume(
+					&fs,
+					fs.search_index(),
+					Path::new("/main"),
+					&api::SearchQuery::new("Needle"),
+				)
 				.await
-				.unwrap();
+				.unwrap()
+				.is_empty()
+			);
+			let cloned_found = api::search_volume(
+				&fs,
+				fs.search_index(),
+				Path::new("/snap"),
+				&api::SearchQuery::new("Needle"),
+			)
+			.await
+			.unwrap();
 			assert_eq!(cloned_found.len(), 1);
 			assert_eq!(cloned_found[0].line_text, "before Needle after");
 			let snap_attr = Volume::stat(&fs, Path::new("/snap/text")).await.unwrap();
@@ -2046,7 +2056,7 @@ mod tests {
 				.await
 				.unwrap();
 			assert_eq!(
-				api::decode_sig_xattr(&snap_attr, &snap_raw),
+				api::sig::decode_sig_xattr(&snap_attr, &snap_raw),
 				Some(FileSignatures::compute(&data))
 			);
 		});
@@ -2058,8 +2068,8 @@ mod tests {
 	}
 
 	impl Volume for SearchReads<'_> {
-		async fn walk(&self, path: &Path) -> io::Result<Vec<WalkEntry>> {
-			self.fs.walk(path).await
+		async fn list(&self, path: &Path) -> io::Result<Vec<WalkEntry>> {
+			Volume::list(self.fs, path).await
 		}
 		async fn getxattr(&self, path: &Path, name: &CStr) -> io::Result<Vec<u8>> {
 			Volume::getxattr(self.fs, path, name).await
@@ -2070,12 +2080,6 @@ mod tests {
 		async fn read_range(&self, path: &Path, offset: u64, len: usize) -> io::Result<Vec<u8>> {
 			self.ranges.borrow_mut().push((offset, len));
 			self.fs.read_range(path, offset, len.min(97)).await
-		}
-	}
-
-	impl Search for SearchReads<'_> {
-		fn search_index(&self) -> Option<&SearchIndex> {
-			self.fs.search_index()
 		}
 	}
 
@@ -2093,10 +2097,14 @@ mod tests {
 				fs: &fs,
 				ranges: RefCell::new(Vec::new()),
 			};
-			let found = counted
-				.search(Path::new("/"), &api::SearchQuery::new(&needle))
-				.await
-				.unwrap();
+			let found = api::search_volume(
+				&counted,
+				fs.search_index(),
+				Path::new("/"),
+				&api::SearchQuery::new(&needle),
+			)
+			.await
+			.unwrap();
 			assert_eq!(found.len(), 1);
 			assert_eq!((found[0].line, found[0].column), (pos / 2 + 1, 2));
 			assert!(
@@ -2108,18 +2116,22 @@ mod tests {
 			);
 			counted.ranges.borrow_mut().clear();
 			assert!(
-				counted
-					.search(Path::new("/"), &api::SearchQuery::new("ZZnotpresentZZ"))
-					.await
-					.unwrap()
-					.is_empty()
+				api::search_volume(
+					&counted,
+					fs.search_index(),
+					Path::new("/"),
+					&api::SearchQuery::new("ZZnotpresentZZ"),
+				)
+				.await
+				.unwrap()
+				.is_empty()
 			);
 			assert!(counted.ranges.borrow().is_empty());
 		});
 	}
 
 	use std::future::Future;
-	use std::path::Path;
+	use std::path::{Path, PathBuf};
 	use std::sync::{Arc, Mutex};
 	use std::task::{Context as TaskContext, Poll, Waker};
 
@@ -2238,7 +2250,7 @@ mod tests {
 		let main = block_on(fs.lookup(&ctx, ROOT_ID, c"main")).unwrap();
 		let src = block_on(fs.lookup(&ctx, main.inode, c"src")).unwrap();
 		let file = block_on(fs.lookup(&ctx, src.inode, c"lib.rs")).unwrap();
-		let (fh, _) = block_on(fs.open(&ctx, file.inode, O_RDWR)).unwrap();
+		let (fh, _) = block_on(fs.open(&ctx, file.inode, O_RDWR, 0)).unwrap();
 		let mut writer = TestBuf::new(b"PATCHED".to_vec());
 		block_on(Fuse::write(
 			&fs,
@@ -2248,6 +2260,7 @@ mod tests {
 			&mut writer,
 			7,
 			PAGE_SIZE as u64,
+			0,
 		))
 		.unwrap();
 		block_on(fs.release(&ctx, file.inode, 0, fh)).unwrap();
@@ -2302,7 +2315,7 @@ mod tests {
 		))
 		.unwrap();
 
-		let entries = block_on(Volume::walk(&fs, Path::new("/"))).unwrap();
+		let entries = block_on(api::walk(&fs, Path::new("/"))).unwrap();
 		let paths: Vec<PathBuf> = entries.iter().map(|entry| entry.path.clone()).collect();
 		assert_eq!(
 			paths,
@@ -2327,32 +2340,29 @@ mod tests {
 			.unwrap();
 		assert_eq!(lib.attr.size, 3);
 
-		let scoped = block_on(Volume::walk(&fs, Path::new("project/src"))).unwrap();
+		let scoped = block_on(api::walk(&fs, Path::new("project/src"))).unwrap();
 		assert_eq!(scoped.len(), 1);
 		assert_eq!(scoped[0].path, PathBuf::from("lib.rs"));
 
 		assert_eq!(
-			block_on(Volume::walk(&fs, Path::new("/missing")))
+			block_on(api::walk(&fs, Path::new("/missing")))
 				.unwrap_err()
 				.raw_os_error(),
 			Some(libc::ENOENT)
 		);
 		assert_eq!(
-			block_on(Volume::walk(&fs, Path::new("/project/readme")))
+			block_on(api::walk(&fs, Path::new("/project/readme")))
 				.unwrap_err()
 				.raw_os_error(),
 			Some(libc::ENOTDIR)
 		);
 		assert_eq!(
-			block_on(Volume::walk(&fs, Path::new("/project/link")))
+			block_on(api::walk(&fs, Path::new("/project/link")))
 				.unwrap_err()
 				.raw_os_error(),
 			Some(libc::ENOTDIR)
 		);
-		assert_eq!(
-			block_on(Volume::walk(&fs, Path::new("/"))).unwrap(),
-			entries
-		);
+		assert_eq!(block_on(api::walk(&fs, Path::new("/"))).unwrap(), entries);
 	}
 
 	#[test]
@@ -2531,7 +2541,7 @@ mod tests {
 			Volume::readlink(self.0, path).await
 		}
 
-		async fn list(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+		async fn list(&self, path: &Path) -> io::Result<Vec<WalkEntry>> {
 			Volume::list(self.0, path).await
 		}
 
@@ -2561,8 +2571,8 @@ mod tests {
 
 		let listing = ListingOnly(&fs);
 		assert_eq!(
-			block_on(Volume::walk(&listing, Path::new("/work"))).unwrap(),
-			block_on(Volume::walk(&fs, Path::new("/work"))).unwrap()
+			block_on(api::walk(&listing, Path::new("/work"))).unwrap(),
+			block_on(api::walk(&fs, Path::new("/work"))).unwrap()
 		);
 
 		let base_view = SubVolume::new(ListingOnly(&fs), "/base").unwrap();
@@ -2588,7 +2598,7 @@ mod tests {
 			Volume::readlink(self.fs, path).await
 		}
 
-		async fn list(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+		async fn list(&self, path: &Path) -> io::Result<Vec<WalkEntry>> {
 			Volume::list(self.fs, path).await
 		}
 
@@ -2642,12 +2652,13 @@ mod tests {
 				flags: O_RDWR,
 				mode: 0o644,
 				umask: 0o022,
+				fuse_flags: 0,
 			},
 		))
 		.unwrap();
 		let mut input = TestBuf::new(b"hello".to_vec());
 		assert_eq!(
-			block_on(Fuse::write(&fs, &ctx, entry.inode, fh, &mut input, 5, 0)).unwrap(),
+			block_on(Fuse::write(&fs, &ctx, entry.inode, fh, &mut input, 5, 0, 0,)).unwrap(),
 			5
 		);
 		block_on(fs.release(&ctx, entry.inode, 0, fh)).unwrap();
@@ -2663,12 +2674,172 @@ mod tests {
 		}
 
 		block_on(fs.unlink(&ctx, ROOT_ID, c"a.txt")).unwrap();
-		let (fh2, _) = block_on(fs.open(&ctx, linked.inode, O_RDONLY)).unwrap();
+		let (fh2, _) = block_on(fs.open(&ctx, linked.inode, O_RDONLY, 0)).unwrap();
 		let mut out = TestBuf::new(vec![0u8; 8]);
 		let n = block_on(Fuse::read(&fs, &ctx, linked.inode, fh2, &mut out, 8, 0)).unwrap();
 		assert_eq!(n, 5);
 		assert_eq!(out.bytes(), b"hello");
 		block_on(fs.release(&ctx, linked.inode, 0, fh2)).unwrap();
+	}
+
+	#[test]
+	fn fuse_handle_killpriv_v2() {
+		let fs = MemFs::new(false);
+		let ctx = Context::default();
+
+		let caps = block_on(fs.init(u32::MAX)).unwrap();
+		assert_ne!(caps & api::FUSE_HANDLE_KILLPRIV_V2, 0);
+		assert_ne!(caps & api::FUSE_PARALLEL_DIROPS, 0);
+		assert_eq!(block_on(fs.init(0)).unwrap(), 0);
+
+		let create = |name: &CStr, mode: u32| -> (u64, u64) {
+			let (entry, fh, _) = block_on(fs.create(
+				&ctx,
+				ROOT_ID,
+				name,
+				CreateArgs {
+					flags: O_RDWR,
+					mode,
+					umask: 0,
+					fuse_flags: 0,
+				},
+			))
+			.unwrap();
+			(entry.inode, fh)
+		};
+		let set_cap = |ino: u64| {
+			fs.state
+				.borrow_mut()
+				.tree
+				.node_mut(ino)
+				.unwrap()
+				.xattrs
+				.insert(b"security.capability".to_vec(), b"cap".to_vec());
+		};
+		let has_cap = |ino: u64| {
+			fs.state
+				.borrow()
+				.tree
+				.node(ino)
+				.unwrap()
+				.xattrs
+				.contains_key(b"security.capability".as_slice())
+		};
+		let mode = |ino: u64| fs.state.borrow().tree.node(ino).unwrap().attr.mode & 0o7777;
+
+		// Write clears security.capability and, with the kill flag, suid/sgid.
+		let (ino, fh) = create(c"write", 0o6755);
+		set_cap(ino);
+		let mut input = TestBuf::new(b"x".to_vec());
+		assert_eq!(
+			block_on(Fuse::write(
+				&fs,
+				&ctx,
+				ino,
+				fh,
+				&mut input,
+				1,
+				0,
+				api::FUSE_WRITE_KILL_SUIDGID,
+			))
+			.unwrap(),
+			1
+		);
+		assert!(!has_cap(ino));
+		assert_eq!(mode(ino), 0o0755);
+
+		// A write without the kill flag still clears security.capability but keeps
+		// suid/sgid.
+		let (ino, fh) = create(c"write-no-kill", 0o6755);
+		set_cap(ino);
+		let mut input = TestBuf::new(b"x".to_vec());
+		assert_eq!(
+			block_on(Fuse::write(&fs, &ctx, ino, fh, &mut input, 1, 0, 0)).unwrap(),
+			1
+		);
+		assert!(!has_cap(ino));
+		assert_eq!(mode(ino), 0o6755);
+
+		// Without group execute, kill leaves setgid intact.
+		let (ino, fh) = create(c"write-nonexec", 0o2644);
+		let mut input = TestBuf::new(b"x".to_vec());
+		assert_eq!(
+			block_on(Fuse::write(
+				&fs,
+				&ctx,
+				ino,
+				fh,
+				&mut input,
+				1,
+				0,
+				api::FUSE_WRITE_KILL_SUIDGID,
+			))
+			.unwrap(),
+			1
+		);
+		assert_eq!(mode(ino), 0o2644);
+
+		// Truncate clears security.capability; the kill flag also clears suid/sgid.
+		let (ino, _) = create(c"trunc", 0o6755);
+		set_cap(ino);
+		block_on(Fuse::setattr(
+			&fs,
+			&ctx,
+			ino,
+			Attr::default(),
+			None,
+			FATTR_SIZE,
+		))
+		.unwrap();
+		assert!(!has_cap(ino));
+		assert_eq!(mode(ino), 0o6755);
+
+		let (ino, _) = create(c"trunc-kill", 0o6755);
+		set_cap(ino);
+		block_on(Fuse::setattr(
+			&fs,
+			&ctx,
+			ino,
+			Attr::default(),
+			None,
+			FATTR_SIZE | api::FATTR_KILL_SUIDGID,
+		))
+		.unwrap();
+		assert!(!has_cap(ino));
+		assert_eq!(mode(ino), 0o0755);
+
+		// Changing ownership clears security.capability and suid/sgid.
+		let (ino, _) = create(c"chown", 0o6755);
+		set_cap(ino);
+		block_on(Fuse::setattr(
+			&fs,
+			&ctx,
+			ino,
+			Attr {
+				uid: 1000,
+				..Attr::default()
+			},
+			None,
+			FATTR_UID,
+		))
+		.unwrap();
+		assert!(!has_cap(ino));
+		assert_eq!(mode(ino), 0o0755);
+
+		// O_TRUNC clears security.capability, and with FUSE_OPEN_KILL_SUIDGID also
+		// clears suid/sgid.
+		let (ino, _) = create(c"open-trunc", 0o6755);
+		set_cap(ino);
+		let (fh, _) = block_on(fs.open(&ctx, ino, O_RDWR | O_TRUNC, 0)).unwrap();
+		assert!(!has_cap(ino));
+		assert_eq!(mode(ino), 0o6755);
+		block_on(fs.release(&ctx, ino, 0, fh)).unwrap();
+
+		let (ino, _) = create(c"open-trunc-kill", 0o6755);
+		let (fh, _) =
+			block_on(fs.open(&ctx, ino, O_RDWR | O_TRUNC, api::FUSE_OPEN_KILL_SUIDGID)).unwrap();
+		assert_eq!(mode(ino), 0o0755);
+		block_on(fs.release(&ctx, ino, 0, fh)).unwrap();
 	}
 }
 

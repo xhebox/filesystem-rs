@@ -50,7 +50,7 @@ fn bench(name: &str, read: bool, stride: usize) {
 	let ctx = Context::default();
 	completion::block_on(async {
 		let ino = fs.lookup(&ctx, 1, c"data").await.unwrap().inode;
-		let (fh, _) = fs.open(&ctx, ino, 2).await.unwrap();
+		let (fh, _) = fs.open(&ctx, ino, 2, 0).await.unwrap();
 		// Warm up once, then time seven full passes. Each write starts at EOF 0.
 		let mut samples = Vec::new();
 		for round in 0..8 {
@@ -64,7 +64,7 @@ fn bench(name: &str, read: bool, stride: usize) {
 					fs.read(&ctx, ino, fh, &mut guest, size as u32, offset)
 						.await
 				} else {
-					fs.write(&ctx, ino, fh, &mut guest, size as u32, offset)
+					fs.write(&ctx, ino, fh, &mut guest, size as u32, offset, 0)
 						.await
 				}
 				.unwrap();

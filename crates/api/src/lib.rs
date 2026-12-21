@@ -1,5 +1,5 @@
 //! [`Fuse`] transport operations, path-addressed [`Volume`] access,
-//! [`SubVolume`] scoping, and tree diffing.
+//! [`SubVolume`] scoping, tree diffing, and literal search.
 
 mod diff;
 mod fuse;
@@ -9,16 +9,16 @@ mod volume;
 
 pub use diff::{DiffEntry, DiffKind, diff_trees, diff_volumes};
 pub use fuse::{
-	Attr, Context, CreateArgs, DirEntry, DirentInfo, Entry, Extent, Fuse, GetxattrReply, Kstatfs,
-	ListxattrReply, ZeroCopyReader, ZeroCopyWriter,
+	Attr, Context, CreateArgs, DirEntry, DirentInfo, Entry, Extent, FATTR_KILL_SUIDGID,
+	FUSE_HANDLE_KILLPRIV_V2, FUSE_OPEN_KILL_SUIDGID, FUSE_PARALLEL_DIROPS, FUSE_WRITE_KILL_SUIDGID,
+	Fuse, GetxattrReply, Kstatfs, ListxattrReply, ZeroCopyReader, ZeroCopyWriter, clear_suid_sgid,
 };
 pub use memory::{Memory, MemoryRange};
-pub use volume::{
-	BoxFuture, SubVolume, Volume, VolumeWriter, WalkEntry, name_to_path, should_skip_subtree,
-};
-
 pub use search::{
-	FileSignatures, FileStamp, IndexOptions, PageSig, SEARCH_OVERLAP, SEARCH_PAGE_SIZE, SIG_BYTES,
-	Search, SearchIndex, SearchMatch, SearchQuery, XATTR_SIG_NAME, compute_file_sigs,
-	compute_page_sig, decode_sig_xattr, encode_sig_xattr, query_buckets, search_volume,
+	FilterDecision, IndexOptions, MatchGrouping, SearchIndex, SearchMatch, SearchOptions,
+	SearchQuery, SearchReport, TruncatedBy, search, search_volume, sig,
+};
+pub use volume::{
+	BoxFuture, SubVolume, Volume, VolumeWriter, WalkEntry, Walker, name_to_path,
+	should_skip_subtree, walk, walk_excluding,
 };
