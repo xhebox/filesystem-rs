@@ -62,13 +62,16 @@ const _: () = {
 pub struct juicefs_entry {
 	pub ino: u64,
 	pub attr: juicefs_attr,
+	pub direct_io: u8,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-	["Size of juicefs_entry"][::std::mem::size_of::<juicefs_entry>() - 96usize];
+	["Size of juicefs_entry"][::std::mem::size_of::<juicefs_entry>() - 104usize];
 	["Alignment of juicefs_entry"][::std::mem::align_of::<juicefs_entry>() - 8usize];
 	["Offset of field: juicefs_entry::ino"][::std::mem::offset_of!(juicefs_entry, ino) - 0usize];
 	["Offset of field: juicefs_entry::attr"][::std::mem::offset_of!(juicefs_entry, attr) - 8usize];
+	["Offset of field: juicefs_entry::direct_io"]
+		[::std::mem::offset_of!(juicefs_entry, direct_io) - 96usize];
 };
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -498,6 +501,7 @@ unsafe extern "C" {
 		ctx: *mut juicefs_ctx,
 		ino: u64,
 		flags: u32,
+		killSuidgid: ::std::os::raw::c_int,
 		out: *mut juicefs_entry,
 		fh: *mut u64,
 	) -> ::std::os::raw::c_int;
@@ -511,6 +515,7 @@ unsafe extern "C" {
 		mode: u32,
 		umask: u32,
 		flags: u32,
+		killSuidgid: ::std::os::raw::c_int,
 		out: *mut juicefs_entry,
 		fh: *mut u64,
 	) -> ::std::os::raw::c_int;
@@ -536,6 +541,7 @@ unsafe extern "C" {
 		off: u64,
 		buf: *mut ::std::os::raw::c_char,
 		size: usize,
+		killSuidgid: ::std::os::raw::c_int,
 	) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {

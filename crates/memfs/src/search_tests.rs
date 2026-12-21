@@ -1,5 +1,6 @@
 use crate::tests::block_on;
-use api::{IndexOptions, Search, SearchIndex, SearchQuery, Volume, WalkEntry, XATTR_SIG_NAME};
+use api::sig::XATTR_SIG_NAME;
+use api::{IndexOptions, SearchIndex, SearchQuery, Volume, WalkEntry, search_volume};
 use std::cell::RefCell;
 use std::ffi::CStr;
 use std::io;
@@ -12,7 +13,7 @@ use crate::MemFs;
 struct Counted<'a> {
 	fs: &'a MemFs,
 	index: SearchIndex,
-	walks: AtomicUsize,
+	lists: AtomicUsize,
 	reads: RefCell<Vec<PathBuf>>,
 	xattrs: RefCell<Vec<PathBuf>>,
 	ranges: RefCell<Vec<PathBuf>>,
@@ -26,7 +27,7 @@ impl<'a> Counted<'a> {
 		Self {
 			fs,
 			index: SearchIndex::new(options),
-			walks: AtomicUsize::new(0),
+			lists: AtomicUsize::new(0),
 			reads: RefCell::default(),
 			xattrs: RefCell::default(),
 			ranges: RefCell::default(),
@@ -34,8 +35,8 @@ impl<'a> Counted<'a> {
 	}
 }
 impl Volume for Counted<'_> {
-	async fn walk(&self, root: &Path) -> io::Result<Vec<WalkEntry>> {
-		self.walks.fetch_add(1, Ordering::Relaxed);
+	async fn list(&self, path: &Path) -> io::Result<Vec<WalkEntry>> {
+		self.lists.fetch_add(1, Ordering::Relaxed);
 		let mut yielded = false;
 		std::future::poll_fn(|cx| {
 			if yielded {
@@ -47,11 +48,7 @@ impl Volume for Counted<'_> {
 			}
 		})
 		.await;
-		self.fs.walk(root).await
-	}
-	async fn walk_excluding(&self, root: &Path, skip_trees: &[&str]) -> io::Result<Vec<WalkEntry>> {
-		self.walks.fetch_add(1, Ordering::Relaxed);
-		self.fs.walk_excluding(root, skip_trees).await
+		Volume::list(self.fs, path).await
 	}
 	async fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
 		self.reads.borrow_mut().push(path.to_owned());
@@ -69,11 +66,6 @@ impl Volume for Counted<'_> {
 		Volume::setxattr(self.fs, path, name, raw, flags).await
 	}
 }
-impl Search for Counted<'_> {
-	fn search_index(&self) -> Option<&SearchIndex> {
-		Some(&self.index)
-	}
-}
 
 #[test]
 fn search_reconciles_once_and_restores_unchanged_files_without_reads() {
@@ -88,25 +80,36 @@ fn search_reconciles_once_and_restores_unchanged_files_without_reads() {
 			.unwrap();
 		let first = Counted::new(&fs);
 		assert_eq!(
-			first
-				.search(root, &SearchQuery::new("Needle"))
-				.await
-				.unwrap()
-				.len(),
+			search_volume(
+				&first,
+				Some(&first.index),
+				root,
+				&SearchQuery::new("Needle")
+			)
+			.await
+			.unwrap()
+			.len(),
 			1
 		);
 		let xattrs = first.xattrs.borrow().len();
 		let reads = first.reads.borrow().len();
-		assert_eq!(first.indexed_walk(root).await.unwrap().len(), 2);
 		assert_eq!(
-			first
-				.search(root, &SearchQuery::new("Needle"))
-				.await
-				.unwrap()
-				.len(),
+			first.index.indexed_walk(&first, root).await.unwrap().len(),
+			2
+		);
+		assert_eq!(
+			search_volume(
+				&first,
+				Some(&first.index),
+				root,
+				&SearchQuery::new("Needle")
+			)
+			.await
+			.unwrap()
+			.len(),
 			1
 		);
-		assert_eq!(first.walks.load(Ordering::Relaxed), 1);
+		assert_eq!(first.lists.load(Ordering::Relaxed), 1);
 		assert_eq!(first.xattrs.borrow().len(), xattrs);
 		assert_eq!(first.reads.borrow().len(), reads);
 		assert!(
@@ -117,14 +120,14 @@ fn search_reconciles_once_and_restores_unchanged_files_without_reads() {
 				.all(|p| p == Path::new("/matching"))
 		);
 		let restart = Counted::new(&fs);
-		restart.indexed_walk(root).await.unwrap();
+		restart.index.indexed_walk(&restart, root).await.unwrap();
 		assert!(restart.reads.borrow().is_empty());
 		assert!(restart.xattrs.borrow().iter().all(|p| p == root));
 		Volume::write(&fs, Path::new("/other"), b"different\n")
 			.await
 			.unwrap();
 		let changed = Counted::new(&fs);
-		changed.indexed_walk(root).await.unwrap();
+		changed.index.indexed_walk(&changed, root).await.unwrap();
 		assert_eq!(*changed.reads.borrow(), [PathBuf::from("/other")]);
 	});
 }
@@ -146,8 +149,9 @@ fn index_persists_loads_and_receives_live_mutations() {
 				.unwrap()
 				.is_empty()
 		);
-		fs.search_index().unwrap().notify_reset();
-		fs.indexed_walk(root).await.unwrap();
+		let idx = fs.search_index().unwrap();
+		idx.notify_reset();
+		idx.indexed_walk(&fs, root).await.unwrap();
 		Volume::clone_tree(&fs, Path::new("/src"), Path::new("/snap"))
 			.await
 			.unwrap();
@@ -155,15 +159,20 @@ fn index_persists_loads_and_receives_live_mutations() {
 			.await
 			.unwrap();
 		assert_eq!(
-			fs.search(Path::new("/moved"), &SearchQuery::new("Needle"))
-				.await
-				.unwrap()[0]
+			search_volume(
+				&fs,
+				Some(idx),
+				Path::new("/moved"),
+				&SearchQuery::new("Needle")
+			)
+			.await
+			.unwrap()[0]
 				.path,
 			Path::new("/moved/sub/file")
 		);
 		Volume::remove_all(&fs, Path::new("/moved")).await.unwrap();
 		assert!(
-			fs.indexed_walk(Path::new("/moved"))
+			idx.indexed_walk(&fs, Path::new("/moved"))
 				.await
 				.unwrap()
 				.is_empty()
@@ -172,7 +181,7 @@ fn index_persists_loads_and_receives_live_mutations() {
 			.await
 			.unwrap();
 		assert_eq!(
-			fs.search(root, &SearchQuery::new("Needle"))
+			search_volume(&fs, Some(idx), root, &SearchQuery::new("Needle"))
 				.await
 				.unwrap()
 				.len(),
@@ -182,7 +191,7 @@ fn index_persists_loads_and_receives_live_mutations() {
 			.await
 			.unwrap();
 		assert!(
-			fs.search(root, &SearchQuery::new("Needle"))
+			search_volume(&fs, Some(idx), root, &SearchQuery::new("Needle"))
 				.await
 				.unwrap()
 				.is_empty()
@@ -191,7 +200,7 @@ fn index_persists_loads_and_receives_live_mutations() {
 			.await
 			.unwrap();
 		assert_eq!(
-			fs.search(root, &SearchQuery::new("Needle"))
+			search_volume(&fs, Some(idx), root, &SearchQuery::new("Needle"))
 				.await
 				.unwrap()
 				.len(),
@@ -207,8 +216,8 @@ fn concurrent_first_access_reconciles_only_once() {
 	let fs = MemFs::new(false);
 	let counted = Counted::new(&fs);
 	block_on(async {
-		let mut left = std::pin::pin!(counted.indexed_walk(Path::new("/")));
-		let mut right = std::pin::pin!(counted.indexed_walk(Path::new("/")));
+		let mut left = std::pin::pin!(counted.index.indexed_walk(&counted, Path::new("/")));
+		let mut right = std::pin::pin!(counted.index.indexed_walk(&counted, Path::new("/")));
 		let mut left_done = false;
 		let mut right_done = false;
 		std::future::poll_fn(|cx| {
@@ -228,7 +237,7 @@ fn concurrent_first_access_reconciles_only_once() {
 		})
 		.await;
 	});
-	assert_eq!(counted.walks.load(Ordering::Relaxed), 1);
+	assert_eq!(counted.lists.load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -265,10 +274,14 @@ fn reconciliation_skips_oversized_files_and_excluded_subtrees_without_reading() 
 			},
 		);
 
-		let hits = counted
-			.search(root, &SearchQuery::new("Needle"))
-			.await
-			.unwrap();
+		let hits = search_volume(
+			&counted,
+			Some(&counted.index),
+			root,
+			&SearchQuery::new("Needle"),
+		)
+		.await
+		.unwrap();
 		let hit_paths: Vec<_> = hits.iter().map(|m| m.path.as_path()).collect();
 		assert_eq!(
 			hit_paths,
@@ -286,7 +299,8 @@ fn reconciliation_skips_oversized_files_and_excluded_subtrees_without_reading() 
 		);
 
 		let walked: Vec<_> = counted
-			.indexed_walk(root)
+			.index
+			.indexed_walk(&counted, root)
 			.await
 			.unwrap()
 			.into_iter()
@@ -295,5 +309,51 @@ fn reconciliation_skips_oversized_files_and_excluded_subtrees_without_reading() 
 		assert!(walked.contains(&PathBuf::from("huge.bin")));
 		assert!(walked.contains(&PathBuf::from(".git/config")));
 		assert!(!walked.iter().any(|p| p.starts_with(".git/objects")));
+	});
+}
+
+#[test]
+fn list_is_sorted_single_component_and_does_not_follow_symlinks() {
+	block_on(async {
+		let fs = MemFs::new(false);
+		Volume::create_dir(&fs, Path::new("/sub")).await.unwrap();
+		Volume::write(&fs, Path::new("/sub/inside.txt"), b"x")
+			.await
+			.unwrap();
+		Volume::write(&fs, Path::new("/alpha.txt"), b"a")
+			.await
+			.unwrap();
+		Volume::symlink(&fs, Path::new("/sub"), Path::new("/link"))
+			.await
+			.unwrap();
+
+		let entries = Volume::list(&fs, Path::new("/")).await.unwrap();
+		let paths: Vec<_> = entries.iter().map(|e| e.path.as_path()).collect();
+		assert_eq!(
+			paths,
+			vec![Path::new("alpha.txt"), Path::new("link"), Path::new("sub")]
+		);
+		assert_eq!(entries[1].attr.mode & 0o170000, 0o120000);
+		assert_eq!(
+			Volume::list(&fs, Path::new("/missing"))
+				.await
+				.unwrap_err()
+				.raw_os_error(),
+			Some(libc::ENOENT)
+		);
+		assert_eq!(
+			Volume::list(&fs, Path::new("/alpha.txt"))
+				.await
+				.unwrap_err()
+				.raw_os_error(),
+			Some(libc::ENOTDIR)
+		);
+		assert_eq!(
+			Volume::list(&fs, Path::new("/link"))
+				.await
+				.unwrap_err()
+				.raw_os_error(),
+			Some(libc::ENOTDIR)
+		);
 	});
 }

@@ -7,6 +7,7 @@ vars:
   DIR: '{{.ROOT_DIR}}/target/juicefs-sys'
   ARCHIVE: '{{.DIR}}/libjuicefs-{{.HOST_RUST_OS}}-{{.HOST_RUST_ARCH}}.a'
   TARGETS: x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-pc-windows-msvc aarch64-linux-android
+  JUICEFS_TAGS: netgo,osusergo,nogspt,nogs,noobs,notos,nobos,noqiniu,noks3,noibmcos,noqingstor,noufile,nob2,noswift,nostorj,nohdfs,nosftp,nonfs,nocifs,nodragonfly,notikv,noetcd,nobadger,noazure,nooss,nocos
 
 tasks:
   check:
@@ -50,7 +51,7 @@ tasks:
           mkdir -p tmp '{{.DIR}}'
           (cd crates/juicefs-sys/binding && go mod vendor)
           git apply -p1 --ignore-space-change --directory=crates/juicefs-sys/binding/vendor/github.com/juicedata/juicefs crates/juicefs-sys/binding/patches/*.patch
-          (cd crates/juicefs-sys/binding && CGO_ENABLED=1 go build -mod=vendor -buildmode=c-archive -trimpath -ldflags="-s -w -X=runtime.godebugDefault=asyncpreemptoff=1" -tags=netgo,osusergo,nogspt -o '{{.ROOT_DIR}}/tmp/libjuicefs.a' .)
+          (cd crates/juicefs-sys/binding && CGO_ENABLED=1 go build -mod=vendor -buildmode=c-archive -trimpath -ldflags="-s -w -X=runtime.godebugDefault=asyncpreemptoff=1" -tags={{.JUICEFS_TAGS}} -o '{{.ROOT_DIR}}/tmp/libjuicefs.a' .)
           rm -f tmp/libjuicefs.h '{{.ARCHIVE}}'
           # Strip the constructor, rename Go's entry point, and localize symbols.
           if [ '{{OS}}' = darwin ]; then
@@ -93,6 +94,6 @@ tasks:
           mkdir -p tmp/generate
           (cd crates/juicefs-sys/binding && go mod vendor)
           git apply -p1 --ignore-space-change --directory=crates/juicefs-sys/binding/vendor/github.com/juicedata/juicefs crates/juicefs-sys/binding/patches/*.patch
-          (cd crates/juicefs-sys/binding && CGO_ENABLED=1 go build -mod=vendor -buildmode=c-archive -trimpath -ldflags="-s -w" -tags=netgo,osusergo,nogspt -o '{{.ROOT_DIR}}/tmp/generate/libjuicefs.a' .)
+          (cd crates/juicefs-sys/binding && CGO_ENABLED=1 go build -mod=vendor -buildmode=c-archive -trimpath -ldflags="-s -w" -tags={{.JUICEFS_TAGS}} -o '{{.ROOT_DIR}}/tmp/generate/libjuicefs.a' .)
           rm -f tmp/generate/libjuicefs.a
           bindgen tmp/generate/libjuicefs.h --allowlist-function 'juicefs_.*' --allowlist-type 'juicefs_.*' --with-derive-default --impl-debug --rust-target 1.85 --rust-edition 2024 -o crates/juicefs-sys/src/raw.rs

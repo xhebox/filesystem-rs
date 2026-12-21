@@ -42,14 +42,14 @@ use std::sync::Arc;
 
 use crate::abi::{
 	FATTR_ATIME, FATTR_ATIME_NOW, FATTR_GID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE,
-	FATTR_UID, FOPEN_DIRECT_IO, FUSE_ASYNC_READ, FUSE_BIG_WRITES, ROOT_ID,
+	FATTR_UID, FOPEN_DIRECT_IO, FUSE_ASYNC_READ, FUSE_BIG_WRITES, FUSE_PARALLEL_DIROPS, ROOT_ID,
 };
 use crate::span::{engine_io, read_exact, read_into, write_into};
 use api::{
 	Attr, Context, CreateArgs, DirEntry, DirentInfo, Entry, Fuse, GetxattrReply, Kstatfs,
 	ListxattrReply, Volume, WalkEntry, ZeroCopyReader, ZeroCopyWriter,
 };
-use api::{IndexOptions, Search, SearchIndex};
+use api::{IndexOptions, SearchIndex};
 
 /// Zero attribute/data timeouts: nothing the guest caches may outlive the
 /// request that produced it.
@@ -159,6 +159,9 @@ impl PassthroughFs {
 	}
 	pub fn enable_index(&mut self, options: IndexOptions) {
 		self.index = Some(Arc::new(SearchIndex::new(options)));
+	}
+	pub fn search_index(&self) -> Option<&SearchIndex> {
+		self.index.as_deref()
 	}
 
 	pub fn new(root: File, read_only: bool) -> io::Result<Self> {
@@ -565,7 +568,13 @@ impl FsState {
 		self.getattr(&Context::default(), inode)
 	}
 
-	pub(crate) fn open(&mut self, _: &Context, inode: Inode, flags: u32) -> io::Result<Handle> {
+	pub(crate) fn open(
+		&mut self,
+		_: &Context,
+		inode: Inode,
+		flags: u32,
+		_fuse_flags: u32,
+	) -> io::Result<Handle> {
 		let file = self.open_resource(inode, flags, false)?;
 		let clean_flags =
 			flags & !(libc::O_CREAT as u32 | libc::O_EXCL as u32 | libc::O_TRUNC as u32);
@@ -586,6 +595,7 @@ impl FsState {
 		flags: u32,
 		mode: u32,
 		umask: u32,
+		_fuse_flags: u32,
 	) -> io::Result<(Entry, Handle)> {
 		let file = self.create_resource(parent, name, flags, mode, umask)?;
 		let metadata = file.metadata()?;
@@ -1276,40 +1286,29 @@ impl FsState {
 		Ok(completion::File::new(file))
 	}
 
-	fn volume_walk(&self, path: &Path) -> io::Result<Vec<WalkEntry>> {
+	fn volume_list(&self, path: &Path) -> io::Result<Vec<WalkEntry>> {
 		let parts = split_path(path)?;
-		let root = if parts.is_empty() {
+		let dir = if parts.is_empty() {
 			open_dir_fd(self.node(ROOT_ID)?.file.as_raw_fd(), c".")?
 		} else {
 			let (parent, name) = self.resolve_parent(path)?;
-			if !inspect_name(parent.as_raw_fd(), &name)?
-				.metadata()?
-				.is_dir()
-			{
+			let meta = inspect_name(parent.as_raw_fd(), &name)?.metadata()?;
+			if meta.file_type().is_symlink() || !meta.is_dir() {
 				return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
 			}
 			open_dir_fd(parent.as_raw_fd(), &name)?
 		};
-		let mut out = Vec::new();
-		let mut pending = vec![(root, PathBuf::new())];
-		while let Some((dir, relative)) = pending.pop() {
-			let mut names = list_dir_names(&dir)?;
-			names.sort_by(|a, b| a.to_bytes().cmp(b.to_bytes()));
-			for name in names {
-				let file = inspect_name(dir.as_raw_fd(), &name)?;
-				let metadata = file.metadata()?;
-				let child = relative.join(PathBuf::from(OsStr::from_bytes(name.to_bytes())));
-				out.push(WalkEntry {
-					path: child.clone(),
-					attr: Self::wire_attr(metadata.ino(), &metadata),
-				});
-				if metadata.is_dir() {
-					let child_dir = open_dir_fd(dir.as_raw_fd(), &name)?;
-					pending.push((child_dir, child));
-				}
-			}
+		let mut names = list_dir_names(&dir)?;
+		names.sort_by(|a, b| a.to_bytes().cmp(b.to_bytes()));
+		let mut out = Vec::with_capacity(names.len());
+		for name in names {
+			let file = inspect_name(dir.as_raw_fd(), &name)?;
+			let metadata = file.metadata()?;
+			out.push(WalkEntry {
+				path: PathBuf::from(OsStr::from_bytes(name.to_bytes())),
+				attr: Self::wire_attr(metadata.ino(), &metadata),
+			});
 		}
-		out.sort_by(|a, b| a.path.cmp(&b.path));
 		Ok(out)
 	}
 
@@ -1359,39 +1358,6 @@ impl FsState {
 		symlink(&target_cstr, &parent, &name)
 	}
 
-	fn volume_list(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
-		let parts = split_path(path)?;
-		let dir = self.resolve_dir(&parts)?;
-		let cursor = DirCursor::new(&dir)?;
-		let mut entries = Vec::new();
-		let mut offset = 1u64;
-		loop {
-			errno_clear();
-			let entry = unsafe { libc::readdir(cursor.0.as_ptr()) };
-			if entry.is_null() {
-				let error = io::Error::last_os_error();
-				return if error.raw_os_error() == Some(0) {
-					Ok(entries)
-				} else {
-					Err(error)
-				};
-			}
-			let entry = unsafe { &*entry };
-			let name = unsafe { CStr::from_ptr(entry.d_name.as_ptr()) }.to_bytes();
-			if name == b"." || name == b".." {
-				continue;
-			}
-			validate_component(name)?;
-			entries.push(DirEntry {
-				ino: entry.d_ino,
-				offset,
-				type_: u32::from(entry.d_type),
-				name: name.to_vec(),
-			});
-			offset += 1;
-		}
-	}
-
 	fn volume_create_dir(&self, path: &Path) -> io::Result<()> {
 		self.writable()?;
 		let (parent, name) = self.resolve_parent(path)?;
@@ -1406,7 +1372,11 @@ impl FsState {
 			match open_dir_fd(dir.as_raw_fd(), part) {
 				Ok(next) => dir = next,
 				Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {
-					mkdir(&dir, part, 0o755)?;
+					match mkdir(&dir, part, 0o755) {
+						Ok(()) => {}
+						Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {}
+						Err(error) => return Err(error),
+					}
 					dir = open_dir_fd(dir.as_raw_fd(), part)?;
 				}
 				Err(error) => return Err(error),
@@ -1498,7 +1468,7 @@ impl Fuse for PassthroughFs {
 	type Handle = u64;
 
 	async fn init(&self, capable: u32) -> io::Result<u32> {
-		let want = FUSE_ASYNC_READ | FUSE_BIG_WRITES;
+		let want = FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_PARALLEL_DIROPS;
 		Ok(capable & want)
 	}
 
@@ -1619,10 +1589,16 @@ impl Fuse for PassthroughFs {
 		self.with(|state| state.link(ctx, inode, newparent, newname))
 	}
 
-	async fn open(&self, ctx: &Context, inode: u64, flags: u32) -> io::Result<(u64, u32)> {
+	async fn open(
+		&self,
+		ctx: &Context,
+		inode: u64,
+		flags: u32,
+		fuse_flags: u32,
+	) -> io::Result<(u64, u32)> {
 		self.with(|state| {
 			state
-				.open(ctx, inode, flags)
+				.open(ctx, inode, flags, fuse_flags)
 				.map(|handle| (handle, FOPEN_DIRECT_IO))
 		})
 	}
@@ -1636,7 +1612,15 @@ impl Fuse for PassthroughFs {
 	) -> io::Result<(Entry, u64, u32)> {
 		self.with(|state| {
 			state
-				.create(ctx, parent, name, args.flags, args.mode, args.umask)
+				.create(
+					ctx,
+					parent,
+					name,
+					args.flags,
+					args.mode,
+					args.umask,
+					args.fuse_flags,
+				)
 				.map(|(entry, handle)| (entry, handle, FOPEN_DIRECT_IO))
 		})
 	}
@@ -1664,6 +1648,7 @@ impl Fuse for PassthroughFs {
 		input: &mut dyn ZeroCopyReader,
 		size: u32,
 		offset: u64,
+		_write_flags: u32,
 	) -> io::Result<usize> {
 		if self.state.borrow().read_only {
 			return Err(io::Error::from_raw_os_error(libc::EROFS));
@@ -1924,10 +1909,6 @@ impl Volume for PassthroughFs {
 		Ok(buffer.get_mut().expect("the read landed")[..count].to_vec())
 	}
 
-	async fn walk(&self, root: &Path) -> io::Result<Vec<WalkEntry>> {
-		self.with(|state| state.volume_walk(root))
-	}
-
 	async fn write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
 		async {
 			let file = self.with(|state| state.open_volume_write(path))?;
@@ -1961,7 +1942,7 @@ impl Volume for PassthroughFs {
 		self.with(|state| state.volume_symlink(target, link))
 	}
 
-	async fn list(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+	async fn list(&self, path: &Path) -> io::Result<Vec<WalkEntry>> {
 		self.with(|state| state.volume_list(path))
 	}
 
@@ -2673,11 +2654,5 @@ fn remove_tree(parent: &File, name: &CStr) -> io::Result<()> {
 		unlink(parent, name, true)
 	} else {
 		unlink(parent, name, false)
-	}
-}
-
-impl Search for PassthroughFs {
-	fn search_index(&self) -> Option<&SearchIndex> {
-		self.index.as_deref()
 	}
 }

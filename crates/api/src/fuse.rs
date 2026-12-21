@@ -7,6 +7,34 @@ use std::sync::Arc;
 
 use crate::memory::Memory;
 
+/// `FATTR_KILL_SUIDGID`: the setattr request asks the server to clear the
+/// setuid/setgid bits (Linux `include/uapi/linux/fuse.h`).
+pub const FATTR_KILL_SUIDGID: u32 = 1 << 11;
+
+/// `FUSE_OPEN_KILL_SUIDGID`: clear suid/sgid on open, per executable-file rules.
+pub const FUSE_OPEN_KILL_SUIDGID: u32 = 1 << 0;
+
+/// `FUSE_WRITE_KILL_SUIDGID` (also `FUSE_WRITE_KILL_PRIV`): clear suid/sgid on
+/// write. Not to be confused with `FUSE_WRITE_CACHE` (`1 << 0`) or
+/// `FUSE_WRITE_LOCKOWNER` (`1 << 1`).
+pub const FUSE_WRITE_KILL_SUIDGID: u32 = 1 << 2;
+
+/// `FUSE_HANDLE_KILLPRIV_V2`: the server handles suid/sgid/capability clearing.
+pub const FUSE_HANDLE_KILLPRIV_V2: u32 = 1 << 28;
+
+/// `FUSE_PARALLEL_DIROPS`: allow parallel lookups and readdir.
+pub const FUSE_PARALLEL_DIROPS: u32 = 1 << 18;
+
+/// Clears setuid (`0o4000`), and clears setgid (`0o2000`) only when group-exec
+/// (`0o010`) is set (per Linux `FUSE_HANDLE_KILLPRIV_V2` rules).
+pub const fn clear_suid_sgid(mode: u32) -> u32 {
+	let mut out = mode & !0o4000;
+	if out & 0o010 != 0 {
+		out &= !0o2000;
+	}
+	out
+}
+
 /// Per-request credentials from the guest.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Context {
@@ -22,7 +50,7 @@ impl Context {
 	}
 }
 
-/// A directory entry in a READDIR/READDIRPLUS or [`Volume::list`](crate::Volume::list) reply.
+/// A directory entry in a READDIR/READDIRPLUS reply.
 #[derive(Clone, Debug, Default)]
 pub struct DirEntry {
 	/// Inode number.
@@ -199,11 +227,14 @@ pub trait Fuse {
 		Err(unsupported())
 	}
 
+	/// `fuse_flags` carries the `FUSE_OPEN_*` flags from the request, such as
+	/// [`FUSE_OPEN_KILL_SUIDGID`].
 	async fn open(
 		&self,
 		_ctx: &Context,
 		_inode: Self::Inode,
 		_flags: u32,
+		_fuse_flags: u32,
 	) -> io::Result<(Self::Handle, u32)> {
 		Err(unsupported())
 	}
@@ -230,6 +261,8 @@ pub trait Fuse {
 		Err(unsupported())
 	}
 
+	/// `write_flags` carries the `FUSE_WRITE_*` flags from the request, such as
+	/// [`FUSE_WRITE_KILL_SUIDGID`].
 	async fn write(
 		&self,
 		_ctx: &Context,
@@ -238,6 +271,7 @@ pub trait Fuse {
 		_r: &mut dyn ZeroCopyReader,
 		_size: u32,
 		_offset: u64,
+		_write_flags: u32,
 	) -> io::Result<usize> {
 		Err(unsupported())
 	}
@@ -332,15 +366,29 @@ pub trait Fuse {
 		Err(unsupported())
 	}
 
+	/// Defaults to calling [`readdirplus`](Self::readdirplus) and projecting
+	/// each [`DirentInfo`] into a [`DirEntry`]. Back-ends where `readdirplus`
+	/// performs extra lookups, inode parsing, or different pagination packing
+	/// should override this method.
 	async fn readdir(
 		&self,
-		_ctx: &Context,
-		_inode: Self::Inode,
-		_handle: Self::Handle,
-		_size: u32,
-		_offset: u64,
+		ctx: &Context,
+		inode: Self::Inode,
+		handle: Self::Handle,
+		size: u32,
+		offset: u64,
 	) -> io::Result<Vec<DirEntry>> {
-		Err(unsupported())
+		Ok(self
+			.readdirplus(ctx, inode, handle, size, offset)
+			.await?
+			.into_iter()
+			.map(|(_, info)| DirEntry {
+				ino: info.ino,
+				offset: info.offset,
+				type_: info.type_,
+				name: info.name,
+			})
+			.collect())
 	}
 
 	async fn readdirplus(
@@ -492,8 +540,9 @@ impl<F: Fuse + ?Sized> Fuse for Arc<F> {
 		ctx: &Context,
 		inode: Self::Inode,
 		flags: u32,
+		fuse_flags: u32,
 	) -> io::Result<(Self::Handle, u32)> {
-		(**self).open(ctx, inode, flags).await
+		(**self).open(ctx, inode, flags, fuse_flags).await
 	}
 
 	async fn create(
@@ -526,8 +575,11 @@ impl<F: Fuse + ?Sized> Fuse for Arc<F> {
 		r: &mut dyn ZeroCopyReader,
 		size: u32,
 		offset: u64,
+		write_flags: u32,
 	) -> io::Result<usize> {
-		(**self).write(ctx, inode, handle, r, size, offset).await
+		(**self)
+			.write(ctx, inode, handle, r, size, offset, write_flags)
+			.await
 	}
 
 	async fn fallocate(
@@ -670,6 +722,9 @@ pub struct CreateArgs {
 	pub mode: u32,
 	/// umask the guest applied.
 	pub umask: u32,
+	/// `FUSE_OPEN_*` flags carried by the request, such as
+	/// [`FUSE_OPEN_KILL_SUIDGID`].
+	pub fuse_flags: u32,
 }
 
 /// The dirent fields a READDIRPLUS reply needs beyond [`Entry`].

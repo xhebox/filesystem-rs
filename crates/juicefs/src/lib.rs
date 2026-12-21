@@ -38,10 +38,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use api::{
-	BoxFuture, Context, CreateArgs, DirentInfo, Fuse, GetxattrReply, Kstatfs, ListxattrReply,
+	BoxFuture, Context, CreateArgs, DirentInfo, FUSE_HANDLE_KILLPRIV_V2, FUSE_OPEN_KILL_SUIDGID,
+	FUSE_PARALLEL_DIROPS, FUSE_WRITE_KILL_SUIDGID, Fuse, GetxattrReply, Kstatfs, ListxattrReply,
 	Volume as VolumeApi, VolumeWriter, WalkEntry, ZeroCopyReader, ZeroCopyWriter, name_to_path,
 };
-use api::{IndexOptions, Search, SearchIndex};
+use api::{IndexOptions, SearchIndex};
 use asyncband::oneshot;
 
 mod block_cache;
@@ -225,7 +226,7 @@ impl Default for MountOptions<'_> {
 			no_bgjob: true,
 			io_retries: 10,
 			max_deletes: 2,
-			open_cache: Duration::ZERO,
+			open_cache: Duration::from_secs(5),
 			open_cache_limit: 0,
 			heartbeat: Duration::from_secs(12),
 			skip_dir_nlink: 0,
@@ -253,8 +254,8 @@ impl Default for MountOptions<'_> {
 			put_timeout: Duration::from_secs(60),
 			backup_meta: Duration::ZERO,
 			backup_skip_trash: false,
-			attr_ttl: Duration::ZERO,
-			entry_ttl: Duration::ZERO,
+			attr_ttl: Duration::from_secs(1),
+			entry_ttl: Duration::from_secs(1),
 			restore_state: None,
 		}
 	}
@@ -267,6 +268,9 @@ impl Volume {
 	}
 	pub fn enable_index(&mut self, options: IndexOptions) {
 		self.index = Some(Arc::new(SearchIndex::new(options)));
+	}
+	pub fn search_index(&self) -> Option<&SearchIndex> {
+		self.index.as_deref()
 	}
 
 	/// Formats (or idempotently initializes when `format.force == false`) the
@@ -734,12 +738,30 @@ impl Volume {
 
 	/// Opens a file, returning the entry the VFS gives it and the handle.
 	pub async fn open(&self, ctx: Ctx, ino: u64, flags: u32) -> io::Result<(Entry, u64)> {
+		self.open_inner(ctx, ino, flags, false).await
+	}
+
+	async fn open_inner(
+		&self,
+		ctx: Ctx,
+		ino: u64,
+		flags: u32,
+		kill_suidgid: bool,
+	) -> io::Result<(Entry, u64)> {
 		self.call(move |handle| {
 			let mut out = Entry::default();
 			let mut fh = 0u64;
 			// SAFETY: both out-parameters are valid for the Go side to write.
 			let code = unsafe {
-				binding::juicefs_open(handle, mut_ptr(&ctx), ino, flags, &mut out, &mut fh)
+				binding::juicefs_open(
+					handle,
+					mut_ptr(&ctx),
+					ino,
+					flags,
+					c_int::from(kill_suidgid),
+					&mut out,
+					&mut fh,
+				)
 			};
 			check(code).map(|()| (out, fh))
 		})
@@ -754,6 +776,20 @@ impl Volume {
 		mode: u32,
 		umask: u32,
 		flags: u32,
+	) -> io::Result<(Entry, u64)> {
+		self.create_inner(ctx, parent, name, mode, umask, flags, false)
+			.await
+	}
+
+	async fn create_inner(
+		&self,
+		ctx: Ctx,
+		parent: u64,
+		name: &CStr,
+		mode: u32,
+		umask: u32,
+		flags: u32,
+		kill_suidgid: bool,
 	) -> io::Result<(Entry, u64)> {
 		let name = name.to_owned();
 		self.call(move |handle| {
@@ -770,6 +806,7 @@ impl Volume {
 					mode,
 					umask,
 					flags,
+					c_int::from(kill_suidgid),
 					&mut out,
 					&mut fh,
 				)
@@ -825,6 +862,18 @@ impl Volume {
 		offset: u64,
 		buf: Vec<u8>,
 	) -> io::Result<()> {
+		self.write_inner(ctx, ino, fh, offset, buf, false).await
+	}
+
+	async fn write_inner(
+		&self,
+		ctx: Ctx,
+		ino: u64,
+		fh: u64,
+		offset: u64,
+		buf: Vec<u8>,
+		kill_suidgid: bool,
+	) -> io::Result<()> {
 		self.call(move |handle| {
 			// SAFETY: `buf` lives in this closure for the whole call, and Go only reads it.
 			check(unsafe {
@@ -836,6 +885,7 @@ impl Volume {
 					offset,
 					buf.as_ptr().cast::<c_char>().cast_mut(),
 					buf.len(),
+					c_int::from(kill_suidgid),
 				)
 			})
 		})
@@ -1428,12 +1478,18 @@ const FUSE_READDIRPLUS_AUTO: u32 = 1 << 14;
 #[cfg(target_os = "linux")]
 const FUSE_WANT: u32 = FUSE_ASYNC_READ
 	| FUSE_BIG_WRITES
+	| FUSE_PARALLEL_DIROPS
 	| (1 << 22) // FUSE_MAX_PAGES
 	| FUSE_DO_READDIRPLUS
-	| FUSE_READDIRPLUS_AUTO;
+	| FUSE_READDIRPLUS_AUTO
+	| FUSE_HANDLE_KILLPRIV_V2;
 #[cfg(not(target_os = "linux"))]
-const FUSE_WANT: u32 =
-	FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_DO_READDIRPLUS | FUSE_READDIRPLUS_AUTO;
+const FUSE_WANT: u32 = FUSE_ASYNC_READ
+	| FUSE_BIG_WRITES
+	| FUSE_PARALLEL_DIROPS
+	| FUSE_DO_READDIRPLUS
+	| FUSE_READDIRPLUS_AUTO
+	| FUSE_HANDLE_KILLPRIV_V2;
 
 const TYPE_REGULAR: u8 = 1;
 const TYPE_DIRECTORY: u8 = 2;
@@ -1482,10 +1538,12 @@ fn timeout(duration: Duration) -> (u64, u32) {
 }
 
 fn open_flags(entry: &Entry) -> u32 {
-	if entry.attr.keep_cache != 0 {
+	if entry.direct_io != 0 {
+		FOPEN_DIRECT_IO
+	} else if entry.attr.keep_cache != 0 {
 		FOPEN_KEEP_CACHE
 	} else {
-		FOPEN_DIRECT_IO
+		0
 	}
 }
 
@@ -1777,30 +1835,15 @@ fn sync_resolve_parent(handle: usize, ctx: &Ctx, path: &Path) -> io::Result<(u64
 	Ok((parent, name))
 }
 
-fn sync_walk(
-	handle: usize,
-	ctx: &Ctx,
-	root: &Path,
-	skip_trees: &[&str],
-) -> io::Result<Vec<WalkEntry>> {
-	let parts = split_path(root)?;
-	let root_ino = sync_resolve_dir(handle, ctx, &parts)?;
+fn sync_list(handle: usize, ctx: &Ctx, path: &Path) -> io::Result<Vec<WalkEntry>> {
+	let parts = split_path(path)?;
+	let dir = sync_resolve_dir(handle, ctx, &parts)?;
 	let mut out = Vec::new();
-	let mut pending = vec![(root_ino, PathBuf::new())];
-	while let Some((dir, relative)) = pending.pop() {
-		for entry in sync_readdir_all(handle, ctx, dir)? {
-			let path = relative.join(name_to_path(&entry.name)?);
-			if entry.attr.typ == TYPE_DIRECTORY && api::should_skip_subtree(&path, skip_trees) {
-				continue;
-			}
-			out.push(WalkEntry {
-				path: path.clone(),
-				attr: wire_attr(entry.ino, &entry.attr),
-			});
-			if entry.attr.typ == TYPE_DIRECTORY {
-				pending.push((entry.ino, path));
-			}
-		}
+	for entry in sync_readdir_all(handle, ctx, dir)? {
+		out.push(WalkEntry {
+			path: name_to_path(&entry.name)?,
+			attr: wire_attr(entry.ino, &entry.attr),
+		});
 	}
 	out.sort_by(|a, b| a.path.cmp(&b.path));
 	Ok(out)
@@ -1834,6 +1877,7 @@ fn sync_read_range(
 			mut_ptr(ctx),
 			entry.ino,
 			libc::O_RDONLY as u32,
+			0,
 			&mut opened,
 			&mut fh,
 		)
@@ -1888,6 +1932,7 @@ fn sync_copy_file(
 			mut_ptr(ctx),
 			src_ino,
 			0,
+			0,
 			&mut src_entry,
 			&mut src_fh,
 		)
@@ -1911,6 +1956,7 @@ fn sync_copy_file(
 				mode & 0o7777,
 				0,
 				libc::O_WRONLY as u32,
+				0,
 				&mut dst_entry,
 				&mut dst_fh,
 			)
@@ -1990,19 +2036,15 @@ fn sync_remove_tree(
 }
 
 impl Volume {
-	async fn fuse_attr(&self, ino: u64, raw: Attr) -> api::Attr {
-		let length = self
-			.update_length(ino, raw.full != 0, raw.typ, raw.length)
-			.await
-			.unwrap_or(raw.length);
-		wire_attr(ino, &Attr { length, ..raw })
+	fn fuse_attr(ino: u64, raw: Attr) -> api::Attr {
+		wire_attr(ino, &raw)
 	}
 
-	async fn fuse_entry(&self, raw: Entry) -> api::Entry {
+	fn fuse_entry(&self, raw: Entry) -> api::Entry {
 		api::Entry {
 			inode: raw.ino,
 			generation: 1,
-			attr: self.fuse_attr(raw.ino, raw.attr).await,
+			attr: wire_attr(raw.ino, &raw.attr),
 			attr_timeout: timeout(self.attr_ttl),
 			entry_timeout: timeout(self.entry_ttl),
 		}
@@ -2035,7 +2077,7 @@ impl Fuse for Volume {
 
 	async fn lookup(&self, ctx: &Context, parent: u64, name: &CStr) -> io::Result<api::Entry> {
 		let entry = Volume::lookup(self, to_ctx(ctx), parent, name).await?;
-		Ok(self.fuse_entry(entry).await)
+		Ok(self.fuse_entry(entry))
 	}
 
 	async fn forget(&self, _ctx: &Context, _inode: u64, _count: u64) {}
@@ -2049,7 +2091,7 @@ impl Fuse for Volume {
 		handle: Option<u64>,
 	) -> io::Result<(api::Attr, (u64, u32))> {
 		let attr = Volume::getattr(self, to_ctx(ctx), inode, handle.is_some()).await?;
-		Ok((self.fuse_attr(inode, attr).await, timeout(self.attr_ttl)))
+		Ok((Self::fuse_attr(inode, attr), timeout(self.attr_ttl)))
 	}
 
 	async fn setattr(
@@ -2076,7 +2118,7 @@ impl Fuse for Volume {
 			attr.size,
 		)
 		.await?;
-		Ok((self.fuse_attr(inode, updated).await, timeout(self.attr_ttl)))
+		Ok((Self::fuse_attr(inode, updated), timeout(self.attr_ttl)))
 	}
 
 	async fn readlink(&self, ctx: &Context, inode: u64) -> io::Result<Vec<u8>> {
@@ -2092,7 +2134,7 @@ impl Fuse for Volume {
 	) -> io::Result<api::Entry> {
 		validate_component(name.to_bytes())?;
 		let entry = Volume::symlink(self, to_ctx(ctx), linkname, parent, name).await?;
-		Ok(self.fuse_entry(entry).await)
+		Ok(self.fuse_entry(entry))
 	}
 
 	async fn mknod(
@@ -2106,7 +2148,7 @@ impl Fuse for Volume {
 	) -> io::Result<api::Entry> {
 		validate_component(name.to_bytes())?;
 		let entry = Volume::mknod(self, to_ctx(ctx), parent, name, mode, rdev, umask).await?;
-		Ok(self.fuse_entry(entry).await)
+		Ok(self.fuse_entry(entry))
 	}
 
 	async fn mkdir(
@@ -2119,7 +2161,7 @@ impl Fuse for Volume {
 	) -> io::Result<api::Entry> {
 		validate_component(name.to_bytes())?;
 		let entry = Volume::mkdir(self, to_ctx(ctx), parent, name, mode, umask).await?;
-		Ok(self.fuse_entry(entry).await)
+		Ok(self.fuse_entry(entry))
 	}
 
 	async fn unlink(&self, ctx: &Context, parent: u64, name: &CStr) -> io::Result<()> {
@@ -2155,11 +2197,19 @@ impl Fuse for Volume {
 	) -> io::Result<api::Entry> {
 		validate_component(newname.to_bytes())?;
 		let entry = Volume::link(self, to_ctx(ctx), inode, newparent, newname).await?;
-		Ok(self.fuse_entry(entry).await)
+		Ok(self.fuse_entry(entry))
 	}
 
-	async fn open(&self, ctx: &Context, inode: u64, flags: u32) -> io::Result<(u64, u32)> {
-		let (entry, fh) = Volume::open(self, to_ctx(ctx), inode, flags).await?;
+	async fn open(
+		&self,
+		ctx: &Context,
+		inode: u64,
+		flags: u32,
+		fuse_flags: u32,
+	) -> io::Result<(u64, u32)> {
+		let kill =
+			(flags & (libc::O_TRUNC as u32) != 0) && (fuse_flags & FUSE_OPEN_KILL_SUIDGID != 0);
+		let (entry, fh) = Volume::open_inner(self, to_ctx(ctx), inode, flags, kill).await?;
 		Ok((fh, open_flags(&entry)))
 	}
 
@@ -2171,7 +2221,9 @@ impl Fuse for Volume {
 		args: CreateArgs,
 	) -> io::Result<(api::Entry, u64, u32)> {
 		validate_component(name.to_bytes())?;
-		let (entry, fh) = Volume::create(
+		let kill = (args.flags & (libc::O_TRUNC as u32) != 0)
+			&& (args.fuse_flags & FUSE_OPEN_KILL_SUIDGID != 0);
+		let (entry, fh) = Volume::create_inner(
 			self,
 			to_ctx(ctx),
 			parent,
@@ -2179,10 +2231,11 @@ impl Fuse for Volume {
 			args.mode,
 			args.umask,
 			args.flags,
+			kill,
 		)
 		.await?;
 		let flags = open_flags(&entry);
-		Ok((self.fuse_entry(entry).await, fh, flags))
+		Ok((self.fuse_entry(entry), fh, flags))
 	}
 
 	async fn read(
@@ -2210,10 +2263,12 @@ impl Fuse for Volume {
 		input: &mut dyn ZeroCopyReader,
 		size: u32,
 		offset: u64,
+		write_flags: u32,
 	) -> io::Result<usize> {
+		let kill = write_flags & FUSE_WRITE_KILL_SUIDGID != 0;
 		let memory = input.memory();
 		let buf = gather_extents(&*memory, &input.extents(size as usize), size as usize)?;
-		Volume::write(self, to_ctx(ctx), inode, handle, offset, buf).await?;
+		Volume::write_inner(self, to_ctx(ctx), inode, handle, offset, buf, kill).await?;
 		Ok(size as usize)
 	}
 
@@ -2487,7 +2542,7 @@ impl VolumeApi for Volume {
 			let mut opened = Entry::default();
 			let mut fh = 0u64;
 			check(unsafe {
-				binding::juicefs_open(handle, mut_ptr(&ctx), entry.ino, 0, &mut opened, &mut fh)
+				binding::juicefs_open(handle, mut_ptr(&ctx), entry.ino, 0, 0, &mut opened, &mut fh)
 			})?;
 			let mut buf = vec![0u8; len];
 			let mut n = 0usize;
@@ -2520,29 +2575,6 @@ impl VolumeApi for Volume {
 		.await
 	}
 
-	async fn walk(&self, root: &Path) -> io::Result<Vec<WalkEntry>> {
-		let root = root.to_path_buf();
-		self.call(move |handle| {
-			let ctx = Ctx::default();
-			sync_walk(handle, &ctx, &root, &[])
-		})
-		.await
-	}
-
-	async fn walk_excluding(&self, root: &Path, skip_trees: &[&str]) -> io::Result<Vec<WalkEntry>> {
-		if skip_trees.is_empty() {
-			return VolumeApi::walk(self, root).await;
-		}
-		let root = root.to_path_buf();
-		let owned: Vec<String> = skip_trees.iter().map(|s| (*s).to_owned()).collect();
-		self.call(move |handle| {
-			let ctx = Ctx::default();
-			let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-			sync_walk(handle, &ctx, &root, &refs)
-		})
-		.await
-	}
-
 	async fn write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
 		async {
 			let path = path.to_path_buf();
@@ -2566,6 +2598,7 @@ impl VolumeApi for Volume {
 								mut_ptr(&ctx),
 								existing.ino,
 								(libc::O_WRONLY | libc::O_TRUNC) as u32,
+								0,
 								&mut opened,
 								&mut fh,
 							)
@@ -2584,6 +2617,7 @@ impl VolumeApi for Volume {
 								0o644,
 								0,
 								libc::O_WRONLY as u32,
+								0,
 								&mut created,
 								&mut fh,
 							)
@@ -2603,6 +2637,7 @@ impl VolumeApi for Volume {
 							0,
 							data.as_ptr().cast::<c_char>().cast_mut(),
 							data.len(),
+							0,
 						)
 					})
 				};
@@ -2648,6 +2683,7 @@ impl VolumeApi for Volume {
 								mut_ptr(&ctx),
 								existing.ino,
 								(libc::O_WRONLY | libc::O_TRUNC) as u32,
+								0,
 								&mut opened,
 								&mut fh,
 							)
@@ -2692,6 +2728,7 @@ impl VolumeApi for Volume {
 								0o644,
 								0,
 								libc::O_WRONLY as u32,
+								0,
 								&mut created,
 								&mut fh,
 							)
@@ -2758,23 +2795,11 @@ impl VolumeApi for Volume {
 		.await
 	}
 
-	async fn list(&self, path: &Path) -> io::Result<Vec<api::DirEntry>> {
+	async fn list(&self, path: &Path) -> io::Result<Vec<WalkEntry>> {
 		let path = path.to_path_buf();
 		self.call(move |handle| {
 			let ctx = Ctx::default();
-			let parts = split_path(&path)?;
-			let dir_ino = sync_resolve_dir(handle, &ctx, &parts)?;
-			let entries = sync_readdir_all(handle, &ctx, dir_ino)?;
-			Ok(entries
-				.into_iter()
-				.enumerate()
-				.map(|(idx, e)| api::DirEntry {
-					ino: e.ino,
-					offset: (idx + 1) as u64,
-					type_: typ_to_dt(e.attr.typ),
-					name: e.name,
-				})
-				.collect())
+			sync_list(handle, &ctx, &path)
 		})
 		.await
 	}
@@ -2818,7 +2843,17 @@ impl VolumeApi for Volume {
 							current = entry.ino;
 						}
 						Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {
-							current = sync_mkdir(handle, &ctx, current, part, 0o755)?.ino;
+							current = match sync_mkdir(handle, &ctx, current, part, 0o755) {
+								Ok(entry) => entry.ino,
+								Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
+									let entry = sync_lookup(handle, &ctx, current, part)?;
+									if entry.attr.typ != TYPE_DIRECTORY {
+										return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+									}
+									entry.ino
+								}
+								Err(error) => return Err(error),
+							};
 						}
 						Err(error) => return Err(error),
 					}
@@ -3048,6 +3083,7 @@ impl<'v> VolumeWriter<'v> for JuicefsWriter<'v> {
 							offset,
 							chunk.as_ptr().cast::<c_char>().cast_mut(),
 							chunk.len(),
+							0,
 						)
 					})
 				})
@@ -3111,12 +3147,6 @@ impl Drop for JuicefsWriter<'_> {
 		if code != 0 {
 			drop(unsafe { Box::from_raw(raw) });
 		}
-	}
-}
-
-impl Search for Volume {
-	fn search_index(&self) -> Option<&SearchIndex> {
-		self.index.as_deref()
 	}
 }
 

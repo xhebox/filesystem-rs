@@ -8,14 +8,14 @@
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::sync::{Arc, Mutex};
 
 use api::{
 	Attr, Context, CreateArgs, DirEntry, DirentInfo, Entry, Fuse, GetxattrReply, Kstatfs,
 	ListxattrReply, Volume, WalkEntry, ZeroCopyReader, ZeroCopyWriter, name_to_path,
 };
-use api::{IndexOptions, Search, SearchIndex};
+use api::{IndexOptions, SearchIndex};
 pub use fs_core::BlockRead;
 use fs_core::FileDevice;
 use fs_erofs::dir::ftype;
@@ -117,6 +117,9 @@ impl Erofs {
 	}
 	pub fn enable_index(&mut self, options: IndexOptions) {
 		self.index = Some(Arc::new(SearchIndex::new(options)));
+	}
+	pub fn search_index(&self) -> Option<&SearchIndex> {
+		self.index.as_deref()
 	}
 
 	/// Opens an EROFS image from `device` with the default metadata block cache.
@@ -220,29 +223,22 @@ impl Erofs {
 		Ok(current)
 	}
 
-	fn volume_walk(&self, root: &Path) -> io::Result<Vec<WalkEntry>> {
-		let root_inode = self.resolve_path(root)?;
-		if !root_inode.is_dir() {
+	fn volume_list(&self, path: &Path) -> io::Result<Vec<WalkEntry>> {
+		let dir = self.resolve_path(path)?;
+		if !dir.is_dir() {
 			return Err(errno(libc::ENOTDIR));
 		}
-		let mut out = Vec::new();
-		let mut pending = vec![(root_inode, PathBuf::new())];
-		while let Some((dir, relative)) = pending.pop() {
-			let raw = self.inner.read_dir(&dir).map_err(erofs_io)?;
-			for item in raw
-				.into_iter()
-				.filter(|entry| entry.name != b"." && entry.name != b"..")
-			{
-				let child = self.inner.read_inode(item.nid).map_err(erofs_io)?;
-				let path = relative.join(name_to_path(&item.name)?);
-				out.push(WalkEntry {
-					path: path.clone(),
-					attr: self.wire_attr(&child),
-				});
-				if child.is_dir() {
-					pending.push((child, path));
-				}
-			}
+		let raw = self.inner.read_dir(&dir).map_err(erofs_io)?;
+		let mut out = Vec::with_capacity(raw.len());
+		for item in raw
+			.into_iter()
+			.filter(|entry| entry.name != b"." && entry.name != b"..")
+		{
+			let child = self.inner.read_inode(item.nid).map_err(erofs_io)?;
+			out.push(WalkEntry {
+				path: name_to_path(&item.name)?,
+				attr: self.wire_attr(&child),
+			});
 		}
 		out.sort_by(|a, b| a.path.cmp(&b.path));
 		Ok(out)
@@ -280,7 +276,7 @@ impl Fuse for Erofs {
 	type Handle = u64;
 
 	async fn init(&self, capable: u32) -> io::Result<u32> {
-		Ok(capable & (FUSE_ASYNC_READ | FUSE_MAX_PAGES))
+		Ok(capable & (FUSE_ASYNC_READ | FUSE_MAX_PAGES | api::FUSE_PARALLEL_DIROPS))
 	}
 
 	async fn lookup(&self, _ctx: &Context, parent: u64, name: &CStr) -> io::Result<Entry> {
@@ -383,7 +379,13 @@ impl Fuse for Erofs {
 		Err(errno(libc::EROFS))
 	}
 
-	async fn open(&self, _ctx: &Context, inode: u64, flags: u32) -> io::Result<(u64, u32)> {
+	async fn open(
+		&self,
+		_ctx: &Context,
+		inode: u64,
+		flags: u32,
+		_fuse_flags: u32,
+	) -> io::Result<(u64, u32)> {
 		if flags & O_ACCMODE != O_RDONLY || flags & (O_CREAT | O_TRUNC) != 0 {
 			return Err(errno(libc::EROFS));
 		}
@@ -469,6 +471,7 @@ impl Fuse for Erofs {
 		_input: &mut dyn ZeroCopyReader,
 		_size: u32,
 		_offset: u64,
+		_write_flags: u32,
 	) -> io::Result<usize> {
 		Err(errno(libc::EROFS))
 	}
@@ -766,10 +769,6 @@ impl Volume for Erofs {
 		Ok(buf)
 	}
 
-	async fn walk(&self, root: &Path) -> io::Result<Vec<WalkEntry>> {
-		self.volume_walk(root)
-	}
-
 	async fn write(&self, _path: &Path, _data: &[u8]) -> io::Result<()> {
 		Err(errno(libc::EROFS))
 	}
@@ -788,9 +787,8 @@ impl Volume for Erofs {
 		Err(errno(libc::EROFS))
 	}
 
-	async fn list(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
-		let node = self.resolve_path(path)?;
-		self.read_dir_entries(node.nid, 0, usize::MAX)
+	async fn list(&self, path: &Path) -> io::Result<Vec<WalkEntry>> {
+		self.volume_list(path)
 	}
 
 	async fn create_dir(&self, _path: &Path) -> io::Result<()> {
@@ -871,17 +869,11 @@ fn errno(code: libc::c_int) -> io::Error {
 	io::Error::from_raw_os_error(code)
 }
 
-impl Search for Erofs {
-	fn search_index(&self) -> Option<&SearchIndex> {
-		self.index.as_deref()
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use std::collections::BTreeMap;
 	use std::future::Future;
-	use std::path::Path;
+	use std::path::{Path, PathBuf};
 	use std::sync::{Arc, Mutex};
 	use std::task::{Context as TaskContext, Poll, Waker};
 
@@ -1023,22 +1015,25 @@ mod tests {
 				.raw_os_error(),
 			Some(libc::EROFS)
 		);
-		let mut names: Vec<Vec<u8>> = block_on(fs.list(Path::new("/")))
+		let names: Vec<PathBuf> = block_on(fs.list(Path::new("/")))
 			.unwrap()
 			.into_iter()
-			.map(|e| e.name)
+			.map(|e| e.path)
 			.collect();
-		names.sort();
 		assert_eq!(
 			names,
-			vec![b"hello.txt".to_vec(), b"link".to_vec(), b"sub".to_vec()]
+			vec![
+				PathBuf::from("hello.txt"),
+				PathBuf::from("link"),
+				PathBuf::from("sub"),
+			]
 		);
 	}
 
 	#[test]
 	fn walk_is_relative_sorted_and_never_follows_symlinks() {
 		let fs = sample_erofs();
-		let entries = block_on(Volume::walk(&fs, Path::new("/"))).unwrap();
+		let entries = block_on(api::walk(&fs, Path::new("/"))).unwrap();
 		let paths: Vec<PathBuf> = entries.iter().map(|entry| entry.path.clone()).collect();
 		assert_eq!(
 			paths,
@@ -1056,23 +1051,57 @@ mod tests {
 			.unwrap();
 		assert_eq!(link.attr.mode & 0o170000, 0o120000);
 
-		let scoped = block_on(Volume::walk(&fs, Path::new("sub"))).unwrap();
+		let scoped = block_on(api::walk(&fs, Path::new("sub"))).unwrap();
 		assert_eq!(scoped.len(), 1);
 		assert_eq!(scoped[0].path, PathBuf::from("nested.txt"));
 		assert_eq!(
-			block_on(Volume::walk(&fs, Path::new("/missing")))
+			block_on(api::walk(&fs, Path::new("/missing")))
 				.unwrap_err()
 				.raw_os_error(),
 			Some(libc::ENOENT)
 		);
 		assert_eq!(
-			block_on(Volume::walk(&fs, Path::new("/hello.txt")))
+			block_on(api::walk(&fs, Path::new("/hello.txt")))
 				.unwrap_err()
 				.raw_os_error(),
 			Some(libc::ENOTDIR)
 		);
 		assert_eq!(
-			block_on(Volume::walk(&fs, Path::new("/link")))
+			block_on(api::walk(&fs, Path::new("/link")))
+				.unwrap_err()
+				.raw_os_error(),
+			Some(libc::ENOTDIR)
+		);
+	}
+
+	#[test]
+	fn list_is_sorted_single_component_and_checks_type() {
+		let fs = sample_erofs();
+		let entries = block_on(Volume::list(&fs, Path::new("/"))).unwrap();
+		let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+		assert_eq!(
+			paths,
+			vec![
+				PathBuf::from("hello.txt"),
+				PathBuf::from("link"),
+				PathBuf::from("sub"),
+			]
+		);
+		assert_eq!(entries[1].attr.mode & 0o170000, 0o120000);
+		assert_eq!(
+			block_on(Volume::list(&fs, Path::new("/missing")))
+				.unwrap_err()
+				.raw_os_error(),
+			Some(libc::ENOENT)
+		);
+		assert_eq!(
+			block_on(Volume::list(&fs, Path::new("/hello.txt")))
+				.unwrap_err()
+				.raw_os_error(),
+			Some(libc::ENOTDIR)
+		);
+		assert_eq!(
+			block_on(Volume::list(&fs, Path::new("/link")))
 				.unwrap_err()
 				.raw_os_error(),
 			Some(libc::ENOTDIR)
@@ -1153,7 +1182,7 @@ mod tests {
 			GetxattrReply::Size(_) => panic!("expected value"),
 		}
 
-		let (fh, _) = block_on(fs.open(&ctx, entry.inode, O_RDONLY)).unwrap();
+		let (fh, _) = block_on(fs.open(&ctx, entry.inode, O_RDONLY, 0)).unwrap();
 		let mut out = TestBuf::new(64);
 		let n = block_on(Fuse::read(&fs, &ctx, entry.inode, fh, &mut out, 64, 0)).unwrap();
 		assert_eq!(n, 11);
